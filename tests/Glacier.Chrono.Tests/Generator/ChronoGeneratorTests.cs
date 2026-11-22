@@ -94,6 +94,23 @@ public struct PureGaugeSample
     public float CurrentAmps;
 }
 
+[ChronoTable]
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+public struct DoublePrecisionMetric
+{
+    [Timestamp]
+    public long Ts;
+
+    [Metric]
+    public double LatencyMs;
+
+    [Metric]
+    public float Temperature;
+
+    [Category]
+    public int NodeId;
+}
+
 public class ChronoGeneratorTests : IDisposable
 {
     private readonly string _testDir;
@@ -277,5 +294,96 @@ public class ChronoGeneratorTests : IDisposable
 
         double dirAvg = PureGaugeSampleQueryEngine.GetAverageCurrentAmpsInDirectory(dir, 5000L, 6000L, qBuf);
         Assert.Equal(2.5, dirAvg, precision: 5);
+    }
+
+    [Fact]
+    public void DoublePrecisionMetricTable_CompactsAndQueriesExactDoubleValues()
+    {
+        string dir = Path.Combine(_testDir, "double_metric");
+        const int count = 64;
+        var ring = new HotRingBuffer<DoublePrecisionMetric>(128);
+
+        double expectedNode1Sum = 0.0;
+        int expectedNode1Count = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            double latency = 1.000000123456789 + i * 0.125;
+            int nodeId = i % 3;
+            ring.Write(new DoublePrecisionMetric
+            {
+                Ts = 10_000L + i * 10L,
+                LatencyMs = latency,
+                Temperature = 42.5f + i * 0.1f,
+                NodeId = nodeId
+            });
+
+            if (nodeId == 1 && i >= 10 && i <= 40)
+            {
+                expectedNode1Sum += latency;
+                expectedNode1Count++;
+            }
+        }
+
+        var compBuffers = new DoublePrecisionMetricCompactorBuffers(128);
+        long seq = 0;
+        Assert.True(DoublePrecisionMetricCompactor.CompactBatch(ring, ref seq, count, dir, compBuffers));
+
+        string chunkFile = Path.Combine(dir, "chunk_0.glacier");
+        var qBuffers = new DoublePrecisionMetricQueryBuffers(128);
+
+        double filteredAvg = DoublePrecisionMetricQueryEngine.GetAverageLatencyMsForNodeId(
+            chunkFile,
+            targetNodeId: 1,
+            startTimestamp: 10_000L + 10 * 10L,
+            endTimestamp: 10_000L + 40 * 10L,
+            qBuffers);
+
+        Assert.Equal(expectedNode1Sum / expectedNode1Count, filteredAvg, precision: 12);
+
+        double unfilteredAvg = DoublePrecisionMetricQueryEngine.GetAverageLatencyMs(chunkFile, qBuffers);
+        Assert.True(unfilteredAvg > 1.0 && unfilteredAvg < 10.0);
+    }
+
+    [Fact]
+    public void ChronoGenerator_UnsupportedDecimalMetric_EmitsCHRONO001Error()
+    {
+        string source = """
+            using Glacier.Chrono.Storage;
+
+            namespace TestNs;
+
+            [ChronoTable]
+            public struct BadMetricTable
+            {
+                [Timestamp]
+                public long Ts;
+
+                [Metric]
+                public decimal BadVal;
+            }
+            """;
+
+        var syntaxTree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
+        var refs = new[]
+        {
+            Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(object).Assembly.Location),
+            Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(ChronoTableAttribute).Assembly.Location),
+            Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(typeof(System.Runtime.AssemblyTargetedPatchBandAttribute).Assembly.Location),
+        };
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "Chrono001TestAsm",
+            new[] { syntaxTree },
+            refs,
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary));
+
+        var generator = new Glacier.Chrono.Generator.ChronoGenerator();
+        Microsoft.CodeAnalysis.GeneratorDriver driver = Microsoft.CodeAnalysis.CSharp.CSharpGeneratorDriver.Create(generator);
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out _, out var diagnostics);
+
+        var chrono001 = Assert.Single(diagnostics, d => d.Id == "CHRONO001");
+        Assert.Equal(Microsoft.CodeAnalysis.DiagnosticSeverity.Error, chrono001.Severity);
+        Assert.Contains("BadVal", chrono001.GetMessage(), StringComparison.Ordinal);
+        Assert.Contains("decimal", chrono001.GetMessage(), StringComparison.Ordinal);
     }
 }
