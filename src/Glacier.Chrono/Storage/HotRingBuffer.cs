@@ -12,9 +12,12 @@ namespace Glacier.Chrono.Storage;
 [StructLayout(LayoutKind.Explicit, Size = 64)]
 public struct PaddedSequence
 {
+    /// <summary>Sequence number stored in this padded slot.</summary>
     [FieldOffset(0)]
     public long Value;
 
+    /// <summary>Initializes a new <see cref="PaddedSequence"/> with the given sequence value.</summary>
+    /// <param name="value">Initial sequence number.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public PaddedSequence(long value) => Value = value;
 }
@@ -27,28 +30,47 @@ public struct PaddedSequence
 [StructLayout(LayoutKind.Explicit, Size = 128)]
 public struct PaddedCursor
 {
+    /// <summary>Cursor position stored in this cache-line isolated slot.</summary>
     [FieldOffset(64)]
     public long Value;
 
+    /// <summary>Initializes a new <see cref="PaddedCursor"/> with the given cursor position.</summary>
+    /// <param name="value">Initial cursor position.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public PaddedCursor(long value) => Value = value;
 }
 
+/// <summary>
+/// Lock-free, zero-allocation ring buffer for unmanaged telemetry records with cache-line isolation
+/// and multi-producer / multi-consumer sequence tracking.
+/// </summary>
+/// <typeparam name="T">Unmanaged element type stored in the ring buffer.</typeparam>
 public class HotRingBuffer<T> where T : unmanaged
 {
     private readonly T[] _buffer;
     private readonly PaddedSequence[] _writeSequences;
+    private readonly PaddedSequence[] _readSequences;
     private readonly int _capacity;
     private readonly int _mask;
-    
+
     // Explicitly isolated cursor structs:
     private PaddedCursor _writeCursor;
     private PaddedCursor _readProgress;
+    private PaddedCursor _consumeCursor;
 
+    /// <summary>Gets the power-of-two capacity of the ring buffer.</summary>
     public int Capacity => _capacity;
+
+    /// <summary>Gets the current monotonic write cursor (next sequence to be claimed by a writer).</summary>
     public long WriteCursor => Volatile.Read(ref _writeCursor.Value);
+
+    /// <summary>Gets the highest contiguous committed read sequence (<c>-1</c> before any commit).</summary>
     public long ReadProgress => Volatile.Read(ref _readProgress.Value);
 
+    /// <summary>
+    /// Initializes a new <see cref="HotRingBuffer{T}"/> with capacity rounded up to the next power of two.
+    /// </summary>
+    /// <param name="capacity">Minimum requested element capacity (must be positive).</param>
     public HotRingBuffer(int capacity)
     {
         if (capacity <= 0)
@@ -58,13 +80,16 @@ public class HotRingBuffer<T> where T : unmanaged
         _mask = _capacity - 1;
         _buffer = new T[_capacity];
         _writeSequences = new PaddedSequence[_capacity];
-        
+        _readSequences = new PaddedSequence[_capacity];
+
         _writeCursor.Value = 0;
         _readProgress.Value = -1L;
+        _consumeCursor.Value = 0;
 
         for (int i = 0; i < _capacity; i++)
         {
             _writeSequences[i].Value = -1L;
+            _readSequences[i].Value = -1L;
         }
     }
 
@@ -115,10 +140,19 @@ public class HotRingBuffer<T> where T : unmanaged
     /// Returns <see langword="true"/> if written successfully; <see langword="false"/> if timed out.
     /// Throws <see cref="OperationCanceledException"/> if <paramref name="cancellationToken"/> is canceled.
     /// </summary>
+    /// <param name="item">Item to write into the ring buffer.</param>
+    /// <param name="timeout">Maximum wait duration, <see cref="TimeSpan.Zero"/>, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
     public bool TryWrite(in T item, TimeSpan timeout, CancellationToken cancellationToken = default)
     {
-        long startTimestamp = Stopwatch.GetTimestamp();
-        long timeoutTicks = (long)(timeout.TotalSeconds * Stopwatch.Frequency);
+        if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be non-negative or Timeout.InfiniteTimeSpan.");
+        }
+
+        bool isInfinite = timeout == Timeout.InfiniteTimeSpan;
+        bool isZero = timeout == TimeSpan.Zero;
+        long startTimestamp = (isInfinite || isZero) ? 0L : Stopwatch.GetTimestamp();
 
         SpinWait spinner = default;
 
@@ -139,7 +173,7 @@ public class HotRingBuffer<T> where T : unmanaged
             if (currentWriteCursor - _capacity > currentReadProgress ||
                 Volatile.Read(ref _writeSequences[index].Value) != expectedSequence)
             {
-                if (Stopwatch.GetTimestamp() - startTimestamp > timeoutTicks)
+                if (!isInfinite && (isZero || Stopwatch.GetElapsedTime(startTimestamp) >= timeout))
                 {
                     return false;
                 }
@@ -158,13 +192,18 @@ public class HotRingBuffer<T> where T : unmanaged
     }
 
     /// <summary>
-    /// Tries to read a batch of items from the ring buffer.
-    /// Returns <see langword="true"/> if all items in the requested sequence range are fully written;
-    /// otherwise returns <see langword="false"/> without modifying the destination span.
-    /// Throws <see cref="ArgumentOutOfRangeException"/> if <paramref name="destination"/> length exceeds ring buffer capacity.
+    /// Tries to read a batch of items starting at <paramref name="startSequence"/> from the ring buffer.
+    /// Returns <see langword="true"/> if all items in the requested sequence range are fully written and remain stable
+    /// across the read pass; otherwise returns <see langword="false"/>.
+    /// Throws <see cref="ArgumentOutOfRangeException"/> if <paramref name="startSequence"/> is negative
+    /// or <paramref name="destination"/> length exceeds ring buffer capacity.
     /// </summary>
+    /// <param name="startSequence">Non-negative starting sequence number.</param>
+    /// <param name="destination">Destination span receiving the batch items.</param>
     public bool TryReadBatch(long startSequence, Span<T> destination)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(startSequence);
+
         if (destination.Length > _capacity)
         {
             throw new ArgumentOutOfRangeException(nameof(destination), "Batch size cannot exceed ring buffer capacity.");
@@ -174,7 +213,7 @@ public class HotRingBuffer<T> where T : unmanaged
 
         int batchSize = destination.Length;
 
-        // First pass: Verify all sequences in the batch are fully written
+        // Pass 1: Verify all sequences in the batch are fully written
         for (int i = 0; i < batchSize; i++)
         {
             long targetSequence = startSequence + i;
@@ -185,7 +224,7 @@ public class HotRingBuffer<T> where T : unmanaged
             }
         }
 
-        // Second pass: Copy data from the ring buffer to the destination span
+        // Pass 2: Copy data from the ring buffer to the destination span
         for (int i = 0; i < batchSize; i++)
         {
             long targetSequence = startSequence + i;
@@ -193,12 +232,146 @@ public class HotRingBuffer<T> where T : unmanaged
             destination[i] = _buffer[index];
         }
 
+        // Pass 3: Re-verify slot sequences to detect torn reads from premature external CommitReadProgress calls
+        Thread.MemoryBarrier();
+        for (int i = 0; i < batchSize; i++)
+        {
+            long targetSequence = startSequence + i;
+            int index = (int)(targetSequence & _mask);
+            if (Volatile.Read(ref _writeSequences[index].Value) != targetSequence)
+            {
+                return false;
+            }
+        }
+
         return true;
+    }
+
+    /// <summary>
+    /// Tries to read a batch of items starting at <paramref name="startSequence"/> within the specified timeout,
+    /// bounding spin-waits if a writer stalls.
+    /// </summary>
+    /// <param name="startSequence">Non-negative starting sequence number.</param>
+    /// <param name="destination">Destination span receiving the batch items.</param>
+    /// <param name="timeout">Maximum wait duration, <see cref="TimeSpan.Zero"/>, or <see cref="Timeout.InfiniteTimeSpan"/>.</param>
+    /// <param name="cancellationToken">Optional cancellation token.</param>
+    public bool TryReadBatch(long startSequence, Span<T> destination, TimeSpan timeout, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(startSequence);
+
+        if (destination.Length > _capacity)
+        {
+            throw new ArgumentOutOfRangeException(nameof(destination), "Batch size cannot exceed ring buffer capacity.");
+        }
+
+        if (timeout < TimeSpan.Zero && timeout != Timeout.InfiniteTimeSpan)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), "Timeout must be non-negative or Timeout.InfiniteTimeSpan.");
+        }
+
+        if (destination.IsEmpty)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return true;
+        }
+
+        bool isInfinite = timeout == Timeout.InfiniteTimeSpan;
+        bool isZero = timeout == TimeSpan.Zero;
+        long startTimestamp = (isInfinite || isZero) ? 0L : Stopwatch.GetTimestamp();
+        SpinWait spinner = default;
+
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (TryReadBatch(startSequence, destination))
+            {
+                return true;
+            }
+
+            if (!isInfinite && (isZero || Stopwatch.GetElapsedTime(startTimestamp) >= timeout))
+            {
+                return false;
+            }
+
+            spinner.SpinOnce();
+        }
+    }
+
+    /// <summary>
+    /// Lock-free multi-consumer batch claim: atomically claims the next contiguous <paramref name="destination"/>-sized
+    /// batch if all slots are written, copies them into <paramref name="destination"/>, and returns the claimed
+    /// <paramref name="startSequence"/>. Callers must call <see cref="CommitReadRange"/> after finishing with the slots.
+    /// </summary>
+    /// <param name="destination">Destination span sized to the desired batch length.</param>
+    /// <param name="startSequence">Receives the starting sequence number of the claimed batch.</param>
+    public bool TryConsumeBatch(Span<T> destination, out long startSequence)
+    {
+        if (destination.Length > _capacity)
+        {
+            throw new ArgumentOutOfRangeException(nameof(destination), "Batch size cannot exceed ring buffer capacity.");
+        }
+
+        if (destination.IsEmpty)
+        {
+            startSequence = Volatile.Read(ref _consumeCursor.Value);
+            return true;
+        }
+
+        int batchSize = destination.Length;
+        while (true)
+        {
+            long currentConsume = Volatile.Read(ref _consumeCursor.Value);
+
+            bool allReady = true;
+            for (int i = 0; i < batchSize; i++)
+            {
+                long targetSequence = currentConsume + i;
+                int index = (int)(targetSequence & _mask);
+                if (Volatile.Read(ref _writeSequences[index].Value) != targetSequence)
+                {
+                    allReady = false;
+                    break;
+                }
+            }
+
+            if (!allReady)
+            {
+                startSequence = 0;
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref _consumeCursor.Value, currentConsume + batchSize, currentConsume) == currentConsume)
+            {
+                for (int i = 0; i < batchSize; i++)
+                {
+                    long targetSequence = currentConsume + i;
+                    int index = (int)(targetSequence & _mask);
+                    destination[i] = _buffer[index];
+                }
+
+                Thread.MemoryBarrier();
+
+                for (int i = 0; i < batchSize; i++)
+                {
+                    long targetSequence = currentConsume + i;
+                    int index = (int)(targetSequence & _mask);
+                    if (Volatile.Read(ref _writeSequences[index].Value) != targetSequence)
+                    {
+                        throw new InvalidOperationException("Ring buffer slot was overwritten while consuming batch.");
+                    }
+                }
+
+                startSequence = currentConsume;
+                return true;
+            }
+        }
     }
 
     /// <summary>
     /// Commits the read progress to the specified sequence, allowing slots up to this sequence to be overwritten.
     /// </summary>
+    /// <param name="sequence">Highest sequence number that has been consumed.</param>
     public void CommitReadProgress(long sequence)
     {
         // Only advance the read progress monotonically
@@ -211,6 +384,59 @@ public class HotRingBuffer<T> where T : unmanaged
                 break;
             }
             current = original;
+        }
+    }
+
+    /// <summary>
+    /// Records completion of a consumed range <c>[startSequence, startSequence + count - 1]</c> and advances
+    /// <see cref="ReadProgress"/> strictly across contiguous completed slots without skipping earlier unread ranges.
+    /// </summary>
+    /// <param name="startSequence">Non-negative starting sequence of the completed batch.</param>
+    /// <param name="count">Number of consecutive sequences completed (between 0 and <see cref="Capacity"/>).</param>
+    public void CommitReadRange(long startSequence, int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(startSequence);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+
+        if (count > _capacity)
+        {
+            throw new ArgumentOutOfRangeException(nameof(count), "Count cannot exceed ring buffer capacity.");
+        }
+
+        if (count == 0)
+        {
+            return;
+        }
+
+        for (int i = 0; i < count; i++)
+        {
+            long seq = startSequence + i;
+            int index = (int)(seq & _mask);
+            Volatile.Write(ref _readSequences[index].Value, seq);
+        }
+
+        // Advance _readProgress strictly across contiguous committed slots
+        while (true)
+        {
+            long current = Volatile.Read(ref _readProgress.Value);
+            long next = current + 1;
+            if (Volatile.Read(ref _readSequences[(int)(next & _mask)].Value) != next)
+            {
+                break;
+            }
+
+            long target = next;
+            for (int step = 1; step < _capacity; step++)
+            {
+                long candidate = next + step;
+                if (Volatile.Read(ref _readSequences[(int)(candidate & _mask)].Value) != candidate)
+                {
+                    break;
+                }
+                target = candidate;
+            }
+
+            Interlocked.CompareExchange(ref _readProgress.Value, target, current);
         }
     }
 }

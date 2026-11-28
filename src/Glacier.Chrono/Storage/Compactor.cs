@@ -1,25 +1,51 @@
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO;
 using Glacier.Chrono.Compression;
+using Microsoft.Win32.SafeHandles;
 
 namespace Glacier.Chrono.Storage;
 
+/// <summary>
+/// Pre-allocated scratch buffers reused across <see cref="Compactor"/> batches to avoid heap allocations.
+/// </summary>
 public class CompactorBuffers
 {
+    /// <summary>Reusable row buffer for reading batches from <see cref="HotRingBuffer{T}"/>.</summary>
     public readonly TelemetryRow[] RowBuffer;
+
+    /// <summary>Columnar scratch buffer for sorted 64-bit timestamps.</summary>
     public readonly long[] Timestamps;
+
+    /// <summary>Columnar scratch buffer for CPU usage metrics.</summary>
     public readonly float[] CpuUsages;
+
+    /// <summary>Columnar scratch buffer for memory usage metrics.</summary>
     public readonly float[] MemUsages;
+
+    /// <summary>Columnar scratch buffer for entity identifiers.</summary>
     public readonly int[] EntityIds;
 
+    /// <summary>Reusable output buffer for compressed timestamp bytes.</summary>
     public readonly byte[] CompressedTimestamps;
+
+    /// <summary>Reusable output buffer for compressed CPU usage bytes.</summary>
     public readonly byte[] CompressedCpuUsages;
+
+    /// <summary>Reusable output buffer for compressed memory usage bytes.</summary>
     public readonly byte[] CompressedMemUsages;
+
+    /// <summary>Reusable output buffer for compressed entity identifier bytes.</summary>
     public readonly byte[] CompressedEntityIds;
 
+    /// <summary>Reusable buffer for encoding the <c>.glacier</c> file header.</summary>
     public readonly byte[] FileHeaderBuffer;
 
+    /// <summary>
+    /// Initializes a new <see cref="CompactorBuffers"/> instance sized for up to <paramref name="batchSize"/> rows.
+    /// </summary>
+    /// <param name="batchSize">Maximum number of rows per compacted batch (must be positive).</param>
     public CompactorBuffers(int batchSize)
     {
         if (batchSize <= 0)
@@ -46,6 +72,9 @@ public class CompactorBuffers
     }
 }
 
+/// <summary>
+/// Compacts <see cref="TelemetryRow"/> batches from a <see cref="HotRingBuffer{T}"/> into atomic columnar <c>.glacier</c> chunk files.
+/// </summary>
 public static class Compactor
 {
     /// <summary>
@@ -66,15 +95,43 @@ public static class Compactor
 
     /// <summary>
     /// Compacts a batch of rows from the HotRingBuffer, converting them to compressed columnar format,
-    /// and writing them as a single .glacier chunk file to disk.
+    /// and writing them atomically as a single .glacier chunk file to disk.
     /// Returns <see langword="true"/> if a batch was successfully compacted; <see langword="false"/> if there was insufficient data.
     /// </summary>
+    /// <param name="ringBuffer">Source ring buffer containing telemetry rows.</param>
+    /// <param name="nextSequenceToRead">Starting sequence number to consume; advanced on success.</param>
+    /// <param name="batchSize">Number of rows to compact in this chunk.</param>
+    /// <param name="outputDirectory">Destination directory for the <c>.glacier</c> chunk file.</param>
+    /// <param name="buffers">Pre-allocated compactor scratch buffers.</param>
     public static bool CompactBatch(
         HotRingBuffer<TelemetryRow> ringBuffer,
         ref long nextSequenceToRead,
         int batchSize,
         string outputDirectory,
         CompactorBuffers buffers)
+    {
+        return CompactBatch(ringBuffer, ref nextSequenceToRead, batchSize, outputDirectory, buffers, useAlp: false);
+    }
+
+    /// <summary>
+    /// Compacts a batch of rows from the HotRingBuffer, converting them to compressed columnar format
+    /// (optionally using ALP compression for metric columns when <paramref name="useAlp"/> is <see langword="true"/>),
+    /// and writing them atomically as a single .glacier chunk file to disk.
+    /// Returns <see langword="true"/> if a batch was successfully compacted; <see langword="false"/> if there was insufficient data.
+    /// </summary>
+    /// <param name="ringBuffer">Source ring buffer containing telemetry rows.</param>
+    /// <param name="nextSequenceToRead">Starting sequence number to consume; advanced on success.</param>
+    /// <param name="batchSize">Number of rows to compact in this chunk.</param>
+    /// <param name="outputDirectory">Destination directory for the <c>.glacier</c> chunk file.</param>
+    /// <param name="buffers">Pre-allocated compactor scratch buffers.</param>
+    /// <param name="useAlp">When <see langword="true"/> and <paramref name="batchSize"/> &lt;= 65535, compresses float metrics using <see cref="AlpCompressor"/>; otherwise uses <see cref="GorillaCompressor"/>.</param>
+    public static bool CompactBatch(
+        HotRingBuffer<TelemetryRow> ringBuffer,
+        ref long nextSequenceToRead,
+        int batchSize,
+        string outputDirectory,
+        CompactorBuffers buffers,
+        bool useAlp)
     {
         ArgumentNullException.ThrowIfNull(ringBuffer);
         ArgumentNullException.ThrowIfNull(buffers);
@@ -125,79 +182,145 @@ public static class Compactor
         long minTimestamp = buffers.Timestamps[0];
         long maxTimestamp = buffers.Timestamps[batchSize - 1];
 
-        // 4. Compress each column over the exact [0..batchSize) slice
-        int tsLen = TimestampCompressor.Compress(buffers.Timestamps.AsSpan(0, batchSize), buffers.CompressedTimestamps);
-        int cpuLen = GorillaCompressor.Compress(buffers.CpuUsages.AsSpan(0, batchSize), buffers.CompressedCpuUsages);
-        int memLen = GorillaCompressor.Compress(buffers.MemUsages.AsSpan(0, batchSize), buffers.CompressedMemUsages);
-        int entityLen = IntegerRleCompressor.Compress(buffers.EntityIds.AsSpan(0, batchSize), buffers.CompressedEntityIds);
-
-        // 5. Calculate Column Offsets
-        long tsOffset = HeaderSize;
-        long cpuOffset = tsOffset + tsLen;
-        long memOffset = cpuOffset + cpuLen;
-        long entityOffset = memOffset + memLen;
-
-        // 6. Populate 64-byte-aligned v3 Header
-        Span<byte> header = buffers.FileHeaderBuffer.AsSpan(0, HeaderSize);
-        header.Clear();
-
-        BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), Magic);
-        BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), FormatVersion);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), batchSize);
-
-        // Zone-map timestamp bounds (12..28)
-        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(12, 8), minTimestamp);
-        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(20, 8), maxTimestamp);
-
-        // Timestamps offset & length (28..40)
-        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(28, 8), tsOffset);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(36, 4), tsLen);
-
-        // CPU usages offset & length (40..52)
-        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(40, 8), cpuOffset);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(48, 4), cpuLen);
-
-        // Mem usages offset & length (52..64)
-        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(52, 8), memOffset);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(60, 4), memLen);
-
-        // Entity IDs offset & length (64..76)
-        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(64, 8), entityOffset);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(72, 4), entityLen);
-
-        // Zone-map metric bounds for FormatVersion 3 (76..116)
-        BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(76, 8), minCpu);
-        BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(84, 8), maxCpu);
-        BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(92, 8), minMem);
-        BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(100, 8), maxMem);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(108, 4), minEntity);
-        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(112, 4), maxEntity);
-
-
-        // 7. Write to File
-        Directory.CreateDirectory(outputDirectory);
-        string fileName = Path.Combine(outputDirectory, $"chunk_{nextSequenceToRead}.glacier");
-
-        using (var fs = new FileStream(fileName, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        byte[]? rentedCpuBuffer = null;
+        byte[]? rentedMemBuffer = null;
+        try
         {
-            fs.Write(header);
-            fs.Write(buffers.CompressedTimestamps.AsSpan(0, tsLen));
-            fs.Write(buffers.CompressedCpuUsages.AsSpan(0, cpuLen));
-            fs.Write(buffers.CompressedMemUsages.AsSpan(0, memLen));
-            fs.Write(buffers.CompressedEntityIds.AsSpan(0, entityLen));
+            // 4. Compress each column over the exact [0..batchSize) slice
+            int tsLen = TimestampCompressor.Compress(buffers.Timestamps.AsSpan(0, batchSize), buffers.CompressedTimestamps);
+
+            byte[] cpuOutBuffer = buffers.CompressedCpuUsages;
+            byte[] memOutBuffer = buffers.CompressedMemUsages;
+            int cpuLen;
+            int memLen;
+
+            if (useAlp && batchSize <= ushort.MaxValue)
+            {
+                int maxAlpLen = AlpCompressor.GetMaxCompressedLength(batchSize, sizeof(float));
+                if (cpuOutBuffer.Length < maxAlpLen)
+                {
+                    rentedCpuBuffer = ArrayPool<byte>.Shared.Rent(maxAlpLen);
+                    cpuOutBuffer = rentedCpuBuffer;
+                }
+                if (memOutBuffer.Length < maxAlpLen)
+                {
+                    rentedMemBuffer = ArrayPool<byte>.Shared.Rent(maxAlpLen);
+                    memOutBuffer = rentedMemBuffer;
+                }
+
+                cpuLen = AlpCompressor.CompressFloat(buffers.CpuUsages.AsSpan(0, batchSize), cpuOutBuffer);
+                memLen = AlpCompressor.CompressFloat(buffers.MemUsages.AsSpan(0, batchSize), memOutBuffer);
+            }
+            else
+            {
+                cpuLen = GorillaCompressor.Compress(buffers.CpuUsages.AsSpan(0, batchSize), cpuOutBuffer);
+                memLen = GorillaCompressor.Compress(buffers.MemUsages.AsSpan(0, batchSize), memOutBuffer);
+            }
+
+            int entityLen = IntegerRleCompressor.Compress(buffers.EntityIds.AsSpan(0, batchSize), buffers.CompressedEntityIds);
+
+            // 5. Calculate Column Offsets
+            long tsOffset = HeaderSize;
+            long cpuOffset = tsOffset + tsLen;
+            long memOffset = cpuOffset + cpuLen;
+            long entityOffset = memOffset + memLen;
+
+            // 6. Populate 64-byte-aligned v3 Header
+            Span<byte> header = buffers.FileHeaderBuffer.AsSpan(0, HeaderSize);
+            header.Clear();
+
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), Magic);
+            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), FormatVersion);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), batchSize);
+
+            // Zone-map timestamp bounds (12..28)
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(12, 8), minTimestamp);
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(20, 8), maxTimestamp);
+
+            // Timestamps offset & length (28..40)
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(28, 8), tsOffset);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(36, 4), tsLen);
+
+            // CPU usages offset & length (40..52)
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(40, 8), cpuOffset);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(48, 4), cpuLen);
+
+            // Mem usages offset & length (52..64)
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(52, 8), memOffset);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(60, 4), memLen);
+
+            // Entity IDs offset & length (64..76)
+            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(64, 8), entityOffset);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(72, 4), entityLen);
+
+            // Zone-map metric bounds for FormatVersion 3 (76..116)
+            BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(76, 8), minCpu);
+            BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(84, 8), maxCpu);
+            BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(92, 8), minMem);
+            BinaryPrimitives.WriteDoubleLittleEndian(header.Slice(100, 8), maxMem);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(108, 4), minEntity);
+            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(112, 4), maxEntity);
+
+            // 7. Write Atomically via Unique Temp File + Flush(true) + File.Move
+            Directory.CreateDirectory(outputDirectory);
+            string fileName = Path.Combine(outputDirectory, $"chunk_{nextSequenceToRead}.glacier");
+            string tempPath = $"{fileName}.{Guid.NewGuid():N}.tmp";
+
+            try
+            {
+                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+                {
+                    fs.Write(header);
+                    fs.Write(buffers.CompressedTimestamps.AsSpan(0, tsLen));
+                    fs.Write(cpuOutBuffer.AsSpan(0, cpuLen));
+                    fs.Write(memOutBuffer.AsSpan(0, memLen));
+                    fs.Write(buffers.CompressedEntityIds.AsSpan(0, entityLen));
+                    fs.Flush(flushToDisk: true);
+                }
+
+                File.Move(tempPath, fileName, overwrite: true);
+            }
+            catch
+            {
+                try
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        File.Delete(tempPath);
+                    }
+                }
+                catch
+                {
+                    // Preserve original I/O exception
+                }
+                throw;
+            }
+
+            // 8. Commit Read Progress to Ring Buffer only after atomic move succeeds
+            long lastReadSequence = nextSequenceToRead + batchSize - 1;
+            ringBuffer.CommitReadProgress(lastReadSequence);
+
+            nextSequenceToRead += batchSize;
+            return true;
         }
-
-        // 8. Commit Read Progress to Ring Buffer
-        long lastReadSequence = nextSequenceToRead + batchSize - 1;
-        ringBuffer.CommitReadProgress(lastReadSequence);
-
-        nextSequenceToRead += batchSize;
-        return true;
+        finally
+        {
+            if (rentedCpuBuffer is not null) ArrayPool<byte>.Shared.Return(rentedCpuBuffer);
+            if (rentedMemBuffer is not null) ArrayPool<byte>.Shared.Return(rentedMemBuffer);
+        }
     }
 
     /// <summary>
     /// Reads metric zone-map bounds from a FormatVersion 3 .glacier chunk file header.
     /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="minCpu">Receives the minimum CPU usage value in the chunk.</param>
+    /// <param name="maxCpu">Receives the maximum CPU usage value in the chunk.</param>
+    /// <param name="minMem">Receives the minimum memory usage value in the chunk.</param>
+    /// <param name="maxMem">Receives the maximum memory usage value in the chunk.</param>
+    /// <param name="minEntity">Receives the minimum entity identifier in the chunk.</param>
+    /// <param name="maxEntity">Receives the maximum entity identifier in the chunk.</param>
+    /// <returns><see langword="true"/> if a valid v3 header was read; otherwise <see langword="false"/>.</returns>
     public static bool TryReadMetricZoneMap(
         string chunkFilePath,
         out double minCpu,
@@ -210,9 +333,18 @@ public static class Compactor
         minCpu = maxCpu = minMem = maxMem = 0.0;
         minEntity = maxEntity = 0;
 
-        using var fs = new FileStream(chunkFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using SafeFileHandle handle = File.OpenHandle(chunkFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
         Span<byte> header = stackalloc byte[HeaderSize];
-        int bytesRead = fs.Read(header);
+        int bytesRead = 0;
+        while (bytesRead < HeaderSize)
+        {
+            int read = RandomAccess.Read(handle, header.Slice(bytesRead), bytesRead);
+            if (read == 0)
+            {
+                break;
+            }
+            bytesRead += read;
+        }
         if (bytesRead < HeaderSize) return false;
 
         uint magic = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(0, 4));
@@ -228,4 +360,3 @@ public static class Compactor
         return true;
     }
 }
-

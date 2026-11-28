@@ -13,6 +13,55 @@ namespace Glacier.Chrono.Generator;
 public sealed class ChronoGenerator : IIncrementalGenerator
 {
     private const string ChronoTableAttributeMetadataName = "Glacier.Chrono.Storage.ChronoTableAttribute";
+    private const string StorageAttributeNamespace = "Glacier.Chrono.Storage";
+
+    private static readonly DiagnosticDescriptor UnsupportedMetricTypeRule = new(
+        id: "CHRONO001",
+        title: "Unsupported [Metric] field type",
+        messageFormat: "Metric '{0}' on [ChronoTable] has unsupported type '{1}'; only 'float' and 'double' are supported",
+        category: "Glacier.Chrono.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor MissingTimestampRule = new(
+        id: "CHRONO002",
+        title: "Missing [Timestamp] member on [ChronoTable]",
+        messageFormat: "ChronoTable '{0}' must define a field or property annotated with [Timestamp]",
+        category: "Glacier.Chrono.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor DuplicateTimestampRule = new(
+        id: "CHRONO003",
+        title: "Duplicate [Timestamp] members on [ChronoTable]",
+        messageFormat: "ChronoTable '{0}' defines multiple [Timestamp] members ('{1}'); only one [Timestamp] member is allowed",
+        category: "Glacier.Chrono.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor UnsupportedTimestampTypeRule = new(
+        id: "CHRONO004",
+        title: "Unsupported [Timestamp] member type",
+        messageFormat: "Timestamp '{0}' on [ChronoTable] '{1}' has unsupported type '{2}'; only 'long' is supported",
+        category: "Glacier.Chrono.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor UnsupportedCategoryTypeRule = new(
+        id: "CHRONO005",
+        title: "Unsupported [Category] member type",
+        messageFormat: "Category '{0}' on [ChronoTable] '{1}' has unsupported type '{2}'; only 'int' is supported",
+        category: "Glacier.Chrono.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
+
+    private static readonly DiagnosticDescriptor GenericOrInaccessibleStructRule = new(
+        id: "CHRONO006",
+        title: "Generic or inaccessible [ChronoTable] struct",
+        messageFormat: "ChronoTable '{0}' must be non-generic and accessible from its namespace",
+        category: "Glacier.Chrono.Generator",
+        defaultSeverity: DiagnosticSeverity.Error,
+        isEnabledByDefault: true);
 
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
@@ -44,10 +93,52 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             ? string.Empty
             : structSymbol.ContainingNamespace.ToDisplayString();
 
+        var diagnostics = ImmutableArray.CreateBuilder<DiagnosticModel>();
+        bool isGenericOrInaccessible = false;
+        bool isPublic = true;
+
+        var typeChain = new List<INamedTypeSymbol>();
+        for (INamedTypeSymbol? curr = structSymbol; curr is not null; curr = curr.ContainingType)
+        {
+            typeChain.Add(curr);
+            if (curr.IsGenericType)
+            {
+                isGenericOrInaccessible = true;
+            }
+
+            switch (curr.DeclaredAccessibility)
+            {
+                case Accessibility.Public:
+                    break;
+                case Accessibility.Internal:
+                case Accessibility.ProtectedOrInternal:
+                    isPublic = false;
+                    break;
+                default:
+                    isGenericOrInaccessible = true;
+                    break;
+            }
+        }
+
+        typeChain.Reverse();
+        string rowTypeRef = string.Join(".", typeChain.Select(static t => t.Name));
+        string generatedPrefix = string.Join("_", typeChain.Select(static t => t.Name));
+        string hintPrefixRaw = string.IsNullOrEmpty(ns) ? $"global.{rowTypeRef}" : $"{ns}.{rowTypeRef}";
+        string hintName = SanitizeHintName(hintPrefixRaw) + "_Generated.g.cs";
+
+        if (isGenericOrInaccessible)
+        {
+            diagnostics.Add(new DiagnosticModel(
+                "CHRONO006",
+                structName,
+                null,
+                null,
+                structSymbol.Locations.FirstOrDefault()));
+        }
+
         string? timestampField = null;
         var metrics = ImmutableArray.CreateBuilder<MetricFieldModel>();
         var categories = ImmutableArray.CreateBuilder<string>();
-        var invalidMetrics = ImmutableArray.CreateBuilder<InvalidMetricModel>();
 
         foreach (ISymbol member in structSymbol.GetMembers())
         {
@@ -64,10 +155,39 @@ public sealed class ChronoGenerator : IIncrementalGenerator
 
             foreach (AttributeData attr in member.GetAttributes())
             {
-                string? attrName = attr.AttributeClass?.Name;
+                INamedTypeSymbol? attrClass = attr.AttributeClass;
+                if (attrClass is null ||
+                    attrClass.ContainingNamespace.IsGlobalNamespace ||
+                    attrClass.ContainingNamespace.ToDisplayString() != StorageAttributeNamespace)
+                {
+                    continue;
+                }
+
+                string attrName = attrClass.Name;
                 if (attrName == "TimestampAttribute")
                 {
-                    timestampField = member.Name;
+                    if (timestampField is not null)
+                    {
+                        diagnostics.Add(new DiagnosticModel(
+                            "CHRONO003",
+                            structName,
+                            member.Name,
+                            null,
+                            member.Locations.FirstOrDefault()));
+                    }
+                    else
+                    {
+                        timestampField = member.Name;
+                        if (memberType.SpecialType != SpecialType.System_Int64)
+                        {
+                            diagnostics.Add(new DiagnosticModel(
+                                "CHRONO004",
+                                member.Name,
+                                structName,
+                                memberType.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
+                                member.Locations.FirstOrDefault()));
+                        }
+                    }
                 }
                 else if (attrName == "MetricAttribute")
                 {
@@ -81,57 +201,105 @@ public sealed class ChronoGenerator : IIncrementalGenerator
                     }
                     else
                     {
-                        invalidMetrics.Add(new InvalidMetricModel(
+                        diagnostics.Add(new DiagnosticModel(
+                            "CHRONO001",
                             member.Name,
                             memberType.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
+                            null,
                             member.Locations.FirstOrDefault()));
                     }
                 }
                 else if (attrName == "CategoryAttribute")
                 {
-                    categories.Add(member.Name);
+                    if (memberType.SpecialType == SpecialType.System_Int32)
+                    {
+                        categories.Add(member.Name);
+                    }
+                    else
+                    {
+                        diagnostics.Add(new DiagnosticModel(
+                            "CHRONO005",
+                            member.Name,
+                            structName,
+                            memberType.ToDisplayString(SymbolDisplayFormat.MinimallyQualifiedFormat),
+                            member.Locations.FirstOrDefault()));
+                    }
                 }
             }
         }
 
         if (timestampField is null)
         {
-            return null;
+            diagnostics.Add(new DiagnosticModel(
+                "CHRONO002",
+                structName,
+                null,
+                null,
+                structSymbol.Locations.FirstOrDefault()));
         }
 
         return new ChronoTableModel(
-            structName,
+            rowTypeRef,
+            generatedPrefix,
+            hintName,
             ns,
-            timestampField,
+            isPublic,
+            timestampField ?? string.Empty,
             metrics.ToImmutable(),
             categories.ToImmutable(),
-            invalidMetrics.ToImmutable());
+            diagnostics.ToImmutable());
     }
 
-    private static readonly DiagnosticDescriptor UnsupportedMetricTypeRule = new(
-        id: "CHRONO001",
-        title: "Unsupported [Metric] field type",
-        messageFormat: "Metric '{0}' on [ChronoTable] has unsupported type '{1}'; only 'float' and 'double' are supported",
-        category: "Glacier.Chrono.Generator",
-        defaultSeverity: DiagnosticSeverity.Error,
-        isEnabledByDefault: true);
+    private static string SanitizeHintName(string raw)
+    {
+        var sb = new StringBuilder(raw.Length);
+        foreach (char ch in raw)
+        {
+            sb.Append(ch switch
+            {
+                '<' or '>' or ':' or ',' or '?' or '*' or '|' or '/' or '\\' or '"' or ' ' => '_',
+                _ => ch
+            });
+        }
+        return sb.ToString();
+    }
+
+    private static void ReportDiagnostics(ImmutableArray<DiagnosticModel> diagnostics, SourceProductionContext context)
+    {
+        foreach (var d in diagnostics)
+        {
+            DiagnosticDescriptor descriptor = d.RuleId switch
+            {
+                "CHRONO001" => UnsupportedMetricTypeRule,
+                "CHRONO002" => MissingTimestampRule,
+                "CHRONO003" => DuplicateTimestampRule,
+                "CHRONO004" => UnsupportedTimestampTypeRule,
+                "CHRONO005" => UnsupportedCategoryTypeRule,
+                "CHRONO006" => GenericOrInaccessibleStructRule,
+                _ => UnsupportedMetricTypeRule
+            };
+
+            object?[] args = d.Arg2 is not null
+                ? new object?[] { d.Arg0, d.Arg1, d.Arg2 }
+                : d.Arg1 is not null
+                    ? new object?[] { d.Arg0, d.Arg1 }
+                    : new object?[] { d.Arg0 };
+
+            context.ReportDiagnostic(Diagnostic.Create(descriptor, d.Location ?? Location.None, args));
+        }
+    }
 
     private static void GenerateCodeForStruct(ChronoTableModel model, SourceProductionContext context)
     {
-        if (model.InvalidMetrics.Length > 0)
+        if (model.Diagnostics.Length > 0)
         {
-            foreach (var invalid in model.InvalidMetrics)
-            {
-                context.ReportDiagnostic(Diagnostic.Create(
-                    UnsupportedMetricTypeRule,
-                    invalid.Location ?? Location.None,
-                    invalid.Name,
-                    invalid.TypeName));
-            }
+            ReportDiagnostics(model.Diagnostics, context);
             return;
         }
 
-        string structName = model.StructName;
+        string rowType = model.RowTypeRef;
+        string prefix = model.GeneratedPrefix;
+        string vis = model.IsPublic ? "public" : "internal";
         string ns = model.Namespace;
         string timestampField = model.TimestampField;
         ImmutableArray<MetricFieldModel> metrics = model.Metrics;
@@ -139,34 +307,37 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         bool hasFloatMetric = metrics.Any(static m => !m.IsDouble);
         bool hasDoubleMetric = metrics.Any(static m => m.IsDouble);
 
-        // Dynamic 64-byte-aligned v2 header:
+        // Dynamic 64-byte-aligned header:
         // Magic(4) + Version(4) + RowCount(4) + MinTs(8) + MaxTs(8) + Ts(12) + N * 12
+        // FormatVersion 3 stores metric/category zone-map trailer immediately after the last column so HeaderSize stays identical.
         int rawHeaderBytes = 40 + (metrics.Length + categories.Length) * 12;
         int headerSize = (rawHeaderBytes + 63) & ~63;
+        int zoneMapBytes = metrics.Length * 16 + categories.Length * 8;
 
-        var sb = new StringBuilder(8192);
+        var sb = new StringBuilder(12288);
         sb.AppendLine("// <auto-generated />");
         sb.AppendLine("#nullable enable");
+        sb.AppendLine("#pragma warning disable CS1591");
+        sb.AppendLine("using System;");
+        sb.AppendLine("using System.Buffers;");
+        sb.AppendLine("using System.Buffers.Binary;");
+        sb.AppendLine("using System.IO;");
+        sb.AppendLine("using System.Numerics;");
+        sb.AppendLine("using Glacier.Chrono.Compression;");
+        sb.AppendLine("using Glacier.Chrono.Query;");
+        sb.AppendLine("using Glacier.Chrono.Storage;");
+        sb.AppendLine("using Microsoft.Win32.SafeHandles;");
+        sb.AppendLine();
         if (!string.IsNullOrEmpty(ns))
         {
             sb.AppendLine($"namespace {ns};");
             sb.AppendLine();
         }
 
-        sb.AppendLine("using System;");
-        sb.AppendLine("using System.Buffers.Binary;");
-        sb.AppendLine("using System.IO;");
-        sb.AppendLine("using System.IO.MemoryMappedFiles;");
-        sb.AppendLine("using System.Numerics;");
-        sb.AppendLine("using Glacier.Chrono.Compression;");
-        sb.AppendLine("using Glacier.Chrono.Storage;");
-        sb.AppendLine("using Microsoft.Win32.SafeHandles;");
-        sb.AppendLine();
-
         // 1. CompactorBuffers
-        sb.AppendLine($"public sealed class {structName}CompactorBuffers");
+        sb.AppendLine($"{vis} sealed class {prefix}CompactorBuffers");
         sb.AppendLine("{");
-        sb.AppendLine($"    public readonly {structName}[] RowBuffer;");
+        sb.AppendLine($"    public readonly {rowType}[] RowBuffer;");
         sb.AppendLine("    public readonly long[] Timestamps;");
         foreach (var m in metrics)
             sb.AppendLine($"    public readonly {m.ClrType}[] {m.Name}s;");
@@ -181,10 +352,10 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine();
         sb.AppendLine("    public readonly byte[] FileHeaderBuffer;");
         sb.AppendLine();
-        sb.AppendLine($"    public {structName}CompactorBuffers(int batchSize)");
+        sb.AppendLine($"    public {prefix}CompactorBuffers(int batchSize)");
         sb.AppendLine("    {");
         sb.AppendLine("        if (batchSize <= 0) throw new ArgumentOutOfRangeException(nameof(batchSize), \"Batch size must be greater than zero.\");");
-        sb.AppendLine($"        RowBuffer = new {structName}[batchSize];");
+        sb.AppendLine($"        RowBuffer = new {rowType}[batchSize];");
         sb.AppendLine("        Timestamps = new long[batchSize];");
         foreach (var m in metrics)
             sb.AppendLine($"        {m.Name}s = new {m.ClrType}[batchSize];");
@@ -203,23 +374,35 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine();
 
         // 2. Compactor
-        sb.AppendLine($"public static class {structName}Compactor");
+        sb.AppendLine($"{vis} static class {prefix}Compactor");
         sb.AppendLine("{");
         sb.AppendLine("    public const uint Magic = 0x48434C47;");
-        sb.AppendLine("    public const uint FormatVersion = 2;");
+        sb.AppendLine("    public const uint FormatVersion = 3;");
         sb.AppendLine($"    public const int HeaderSize = {headerSize};");
+        sb.AppendLine($"    private const int ZoneMapTrailerBytes = {zoneMapBytes};");
         sb.AppendLine();
-        sb.AppendLine($"    private readonly struct TimestampComparer : System.Collections.Generic.IComparer<{structName}>");
+        sb.AppendLine($"    private readonly struct TimestampComparer : System.Collections.Generic.IComparer<{rowType}>");
         sb.AppendLine("    {");
-        sb.AppendLine($"        public int Compare({structName} x, {structName} y) => x.{timestampField}.CompareTo(y.{timestampField});");
+        sb.AppendLine($"        public int Compare({rowType} x, {rowType} y) => x.{timestampField}.CompareTo(y.{timestampField});");
         sb.AppendLine("    }");
         sb.AppendLine();
         sb.AppendLine("    public static bool CompactBatch(");
-        sb.AppendLine($"        HotRingBuffer<{structName}> ringBuffer,");
+        sb.AppendLine($"        HotRingBuffer<{rowType}> ringBuffer,");
         sb.AppendLine("        ref long nextSequenceToRead,");
         sb.AppendLine("        int batchSize,");
         sb.AppendLine("        string outputDirectory,");
-        sb.AppendLine($"        {structName}CompactorBuffers buffers)");
+        sb.AppendLine($"        {prefix}CompactorBuffers buffers)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        return CompactBatch(ringBuffer, ref nextSequenceToRead, batchSize, outputDirectory, buffers, useAlp: false);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+        sb.AppendLine("    public static bool CompactBatch(");
+        sb.AppendLine($"        HotRingBuffer<{rowType}> ringBuffer,");
+        sb.AppendLine("        ref long nextSequenceToRead,");
+        sb.AppendLine("        int batchSize,");
+        sb.AppendLine("        string outputDirectory,");
+        sb.AppendLine($"        {prefix}CompactorBuffers buffers,");
+        sb.AppendLine("        bool useAlp)");
         sb.AppendLine("    {");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(ringBuffer);");
         sb.AppendLine("        ArgumentNullException.ThrowIfNull(buffers);");
@@ -228,7 +411,7 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine("            throw new ArgumentOutOfRangeException(nameof(batchSize), \"Batch size must be between 1 and buffers capacity.\");");
         sb.AppendLine("        }");
         sb.AppendLine();
-        sb.AppendLine($"        Span<{structName}> rowSpan = buffers.RowBuffer.AsSpan(0, batchSize);");
+        sb.AppendLine($"        Span<{rowType}> rowSpan = buffers.RowBuffer.AsSpan(0, batchSize);");
         sb.AppendLine("        if (!ringBuffer.TryReadBatch(nextSequenceToRead, rowSpan))");
         sb.AppendLine("        {");
         sb.AppendLine("            return false;");
@@ -236,50 +419,102 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine();
         sb.AppendLine("        MemoryExtensions.Sort(rowSpan, default(TimestampComparer));");
         sb.AppendLine();
+
+        foreach (var m in metrics)
+        {
+            sb.AppendLine($"        double min{m.Name} = double.MaxValue;");
+            sb.AppendLine($"        double max{m.Name} = double.MinValue;");
+        }
+        foreach (string c in categories)
+        {
+            sb.AppendLine($"        int min{c} = int.MaxValue;");
+            sb.AppendLine($"        int max{c} = int.MinValue;");
+        }
+
         sb.AppendLine("        for (int i = 0; i < batchSize; i++)");
         sb.AppendLine("        {");
         sb.AppendLine($"            buffers.Timestamps[i] = rowSpan[i].{timestampField};");
         foreach (var m in metrics)
-            sb.AppendLine($"            buffers.{m.Name}s[i] = rowSpan[i].{m.Name};");
+        {
+            sb.AppendLine($"            {m.ClrType} val{m.Name} = rowSpan[i].{m.Name};");
+            sb.AppendLine($"            buffers.{m.Name}s[i] = val{m.Name};");
+            sb.AppendLine($"            if (val{m.Name} < min{m.Name}) min{m.Name} = val{m.Name};");
+            sb.AppendLine($"            if (val{m.Name} > max{m.Name}) max{m.Name} = val{m.Name};");
+        }
         foreach (string c in categories)
-            sb.AppendLine($"            buffers.{c}s[i] = rowSpan[i].{c};");
+        {
+            sb.AppendLine($"            int val{c} = rowSpan[i].{c};");
+            sb.AppendLine($"            buffers.{c}s[i] = val{c};");
+            sb.AppendLine($"            if (val{c} < min{c}) min{c} = val{c};");
+            sb.AppendLine($"            if (val{c} > max{c}) max{c} = val{c};");
+        }
         sb.AppendLine("        }");
         sb.AppendLine();
         sb.AppendLine("        long minTimestamp = buffers.Timestamps[0];");
         sb.AppendLine("        long maxTimestamp = buffers.Timestamps[batchSize - 1];");
         sb.AppendLine();
-        sb.AppendLine("        int tsLen = TimestampCompressor.Compress(buffers.Timestamps.AsSpan(0, batchSize), buffers.CompressedTimestamps);");
+
         foreach (var m in metrics)
-            sb.AppendLine($"        int {m.Name}Len = GorillaCompressor.Compress(buffers.{m.Name}s.AsSpan(0, batchSize), buffers.Compressed{m.Name}s);");
+            sb.AppendLine($"        byte[]? rented{m.Name}Buffer = null;");
+        if (zoneMapBytes > 1024)
+            sb.AppendLine("        byte[]? rentedZoneMap = null;");
+
+        sb.AppendLine("        try");
+        sb.AppendLine("        {");
+        sb.AppendLine("            int tsLen = TimestampCompressor.Compress(buffers.Timestamps.AsSpan(0, batchSize), buffers.CompressedTimestamps);");
+
+        foreach (var m in metrics)
+        {
+            string elemSize = m.IsDouble ? "sizeof(double)" : "sizeof(float)";
+            string alpMethod = m.IsDouble ? "CompressDouble" : "CompressFloat";
+            sb.AppendLine($"            byte[] out{m.Name}Buffer = buffers.Compressed{m.Name}s;");
+            sb.AppendLine($"            int {m.Name}Len;");
+            sb.AppendLine("            if (useAlp && batchSize <= ushort.MaxValue)");
+            sb.AppendLine("            {");
+            sb.AppendLine($"                int maxAlpLen = AlpCompressor.GetMaxCompressedLength(batchSize, {elemSize});");
+            sb.AppendLine($"                if (out{m.Name}Buffer.Length < maxAlpLen)");
+            sb.AppendLine("                {");
+            sb.AppendLine($"                    rented{m.Name}Buffer = ArrayPool<byte>.Shared.Rent(maxAlpLen);");
+            sb.AppendLine($"                    out{m.Name}Buffer = rented{m.Name}Buffer;");
+            sb.AppendLine("                }");
+            sb.AppendLine($"                {m.Name}Len = AlpCompressor.{alpMethod}(buffers.{m.Name}s.AsSpan(0, batchSize), out{m.Name}Buffer);");
+            sb.AppendLine("            }");
+            sb.AppendLine("            else");
+            sb.AppendLine("            {");
+            sb.AppendLine($"                {m.Name}Len = GorillaCompressor.Compress(buffers.{m.Name}s.AsSpan(0, batchSize), out{m.Name}Buffer);");
+            sb.AppendLine("            }");
+        }
+
         foreach (string c in categories)
-            sb.AppendLine($"        int {c}Len = IntegerRleCompressor.Compress(buffers.{c}s.AsSpan(0, batchSize), buffers.Compressed{c}s);");
+            sb.AppendLine($"            int {c}Len = IntegerRleCompressor.Compress(buffers.{c}s.AsSpan(0, batchSize), buffers.Compressed{c}s);");
+
         sb.AppendLine();
-        sb.AppendLine($"        long tsOffset = {headerSize};");
+        sb.AppendLine($"            long tsOffset = {headerSize};");
 
         string prevOffset = "tsOffset";
         string prevLen = "tsLen";
         foreach (var m in metrics)
         {
-            sb.AppendLine($"        long {m.Name}Offset = {prevOffset} + {prevLen};");
+            sb.AppendLine($"            long {m.Name}Offset = {prevOffset} + {prevLen};");
             prevOffset = $"{m.Name}Offset";
             prevLen = $"{m.Name}Len";
         }
         foreach (string c in categories)
         {
-            sb.AppendLine($"        long {c}Offset = {prevOffset} + {prevLen};");
+            sb.AppendLine($"            long {c}Offset = {prevOffset} + {prevLen};");
             prevOffset = $"{c}Offset";
             prevLen = $"{c}Len";
         }
         sb.AppendLine();
-        sb.AppendLine("        Span<byte> header = buffers.FileHeaderBuffer.AsSpan(0, HeaderSize);");
-        sb.AppendLine("        header.Clear();");
-        sb.AppendLine("        BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), Magic);");
-        sb.AppendLine("        BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), FormatVersion);");
-        sb.AppendLine("        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), batchSize);");
-        sb.AppendLine("        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(12, 8), minTimestamp);");
-        sb.AppendLine("        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(20, 8), maxTimestamp);");
-        sb.AppendLine("        BinaryPrimitives.WriteInt64LittleEndian(header.Slice(28, 8), tsOffset);");
-        sb.AppendLine("        BinaryPrimitives.WriteInt32LittleEndian(header.Slice(36, 4), tsLen);");
+        sb.AppendLine("            Span<byte> header = buffers.FileHeaderBuffer.AsSpan(0, HeaderSize);");
+        sb.AppendLine("            header.Clear();");
+        sb.AppendLine("            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(0, 4), Magic);");
+        sb.AppendLine("            BinaryPrimitives.WriteUInt32LittleEndian(header.Slice(4, 4), FormatVersion);");
+        sb.AppendLine("            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(8, 4), batchSize);");
+        sb.AppendLine("            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(12, 8), minTimestamp);");
+        sb.AppendLine("            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(20, 8), maxTimestamp);");
+        sb.AppendLine("            BinaryPrimitives.WriteInt64LittleEndian(header.Slice(28, 8), tsOffset);");
+        sb.AppendLine("            BinaryPrimitives.WriteInt32LittleEndian(header.Slice(36, 4), tsLen);");
         sb.AppendLine();
 
         int slot = 0;
@@ -287,42 +522,170 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         {
             int offsetPos = 40 + slot * 12;
             int lenPos = offsetPos + 8;
-            sb.AppendLine($"        BinaryPrimitives.WriteInt64LittleEndian(header.Slice({offsetPos}, 8), {m.Name}Offset);");
-            sb.AppendLine($"        BinaryPrimitives.WriteInt32LittleEndian(header.Slice({lenPos}, 4), {m.Name}Len);");
+            sb.AppendLine($"            BinaryPrimitives.WriteInt64LittleEndian(header.Slice({offsetPos}, 8), {m.Name}Offset);");
+            sb.AppendLine($"            BinaryPrimitives.WriteInt32LittleEndian(header.Slice({lenPos}, 4), {m.Name}Len);");
             slot++;
         }
         foreach (string c in categories)
         {
             int offsetPos = 40 + slot * 12;
             int lenPos = offsetPos + 8;
-            sb.AppendLine($"        BinaryPrimitives.WriteInt64LittleEndian(header.Slice({offsetPos}, 8), {c}Offset);");
-            sb.AppendLine($"        BinaryPrimitives.WriteInt32LittleEndian(header.Slice({lenPos}, 4), {c}Len);");
+            sb.AppendLine($"            BinaryPrimitives.WriteInt64LittleEndian(header.Slice({offsetPos}, 8), {c}Offset);");
+            sb.AppendLine($"            BinaryPrimitives.WriteInt32LittleEndian(header.Slice({lenPos}, 4), {c}Len);");
             slot++;
         }
+
+        if (zoneMapBytes > 0)
+        {
+            sb.AppendLine();
+            if (zoneMapBytes <= 1024)
+            {
+                sb.AppendLine($"            Span<byte> zoneMapTrailer = stackalloc byte[{zoneMapBytes}];");
+            }
+            else
+            {
+                sb.AppendLine($"            rentedZoneMap = ArrayPool<byte>.Shared.Rent({zoneMapBytes});");
+                sb.AppendLine($"            Span<byte> zoneMapTrailer = rentedZoneMap.AsSpan(0, {zoneMapBytes});");
+            }
+
+            int zmPos = 0;
+            foreach (var m in metrics)
+            {
+                sb.AppendLine($"            BinaryPrimitives.WriteDoubleLittleEndian(zoneMapTrailer.Slice({zmPos}, 8), min{m.Name});");
+                sb.AppendLine($"            BinaryPrimitives.WriteDoubleLittleEndian(zoneMapTrailer.Slice({zmPos + 8}, 8), max{m.Name});");
+                zmPos += 16;
+            }
+            foreach (string c in categories)
+            {
+                sb.AppendLine($"            BinaryPrimitives.WriteInt32LittleEndian(zoneMapTrailer.Slice({zmPos}, 4), min{c});");
+                sb.AppendLine($"            BinaryPrimitives.WriteInt32LittleEndian(zoneMapTrailer.Slice({zmPos + 4}, 4), max{c});");
+                zmPos += 8;
+            }
+        }
+
         sb.AppendLine();
-        sb.AppendLine("        Directory.CreateDirectory(outputDirectory);");
-        sb.AppendLine("        string fileName = Path.Combine(outputDirectory, $\"chunk_{nextSequenceToRead}.glacier\");");
-        sb.AppendLine();
-        sb.AppendLine("        using (var fs = new FileStream(fileName, FileMode.Create, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))");
-        sb.AppendLine("        {");
-        sb.AppendLine("            fs.Write(header);");
-        sb.AppendLine("            fs.Write(buffers.CompressedTimestamps.AsSpan(0, tsLen));");
+        sb.AppendLine("            Directory.CreateDirectory(outputDirectory);");
+        sb.AppendLine("            string fileName = Path.Combine(outputDirectory, $\"chunk_{nextSequenceToRead}.glacier\");");
+        sb.AppendLine("            string tempPath = $\"{fileName}.{Guid.NewGuid():N}.tmp\";");
+        sb.AppendLine("            try");
+        sb.AppendLine("            {");
+        sb.AppendLine("                using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))");
+        sb.AppendLine("                {");
+        sb.AppendLine("                    fs.Write(header);");
+        sb.AppendLine("                    fs.Write(buffers.CompressedTimestamps.AsSpan(0, tsLen));");
         foreach (var m in metrics)
-            sb.AppendLine($"            fs.Write(buffers.Compressed{m.Name}s.AsSpan(0, {m.Name}Len));");
+            sb.AppendLine($"                    fs.Write(out{m.Name}Buffer.AsSpan(0, {m.Name}Len));");
         foreach (string c in categories)
-            sb.AppendLine($"            fs.Write(buffers.Compressed{c}s.AsSpan(0, {c}Len));");
-        sb.AppendLine("        }");
+            sb.AppendLine($"                    fs.Write(buffers.Compressed{c}s.AsSpan(0, {c}Len));");
+        if (zoneMapBytes > 0)
+            sb.AppendLine("                    fs.Write(zoneMapTrailer);");
+        sb.AppendLine("                    fs.Flush(flushToDisk: true);");
+        sb.AppendLine("                }");
+        sb.AppendLine("                File.Move(tempPath, fileName, overwrite: true);");
+        sb.AppendLine("            }");
+        sb.AppendLine("            catch");
+        sb.AppendLine("            {");
+        sb.AppendLine("                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }");
+        sb.AppendLine("                throw;");
+        sb.AppendLine("            }");
         sb.AppendLine();
-        sb.AppendLine("        long lastReadSequence = nextSequenceToRead + batchSize - 1;");
-        sb.AppendLine("        ringBuffer.CommitReadProgress(lastReadSequence);");
-        sb.AppendLine("        nextSequenceToRead += batchSize;");
+        sb.AppendLine("            long lastReadSequence = nextSequenceToRead + batchSize - 1;");
+        sb.AppendLine("            ringBuffer.CommitReadProgress(lastReadSequence);");
+        sb.AppendLine("            nextSequenceToRead += batchSize;");
+        sb.AppendLine("            return true;");
+        sb.AppendLine("        }");
+        sb.AppendLine("        finally");
+        sb.AppendLine("        {");
+        foreach (var m in metrics)
+            sb.AppendLine($"            if (rented{m.Name}Buffer is not null) ArrayPool<byte>.Shared.Return(rented{m.Name}Buffer);");
+        if (zoneMapBytes > 1024)
+            sb.AppendLine("            if (rentedZoneMap is not null) ArrayPool<byte>.Shared.Return(rentedZoneMap);");
+        sb.AppendLine("        }");
+        sb.AppendLine("    }");
+
+        // Emit TryReadMetricZoneMap
+        sb.AppendLine();
+        sb.Append("    public static bool TryReadMetricZoneMap(string chunkFilePath");
+        foreach (var m in metrics)
+            sb.Append($", out double min{m.Name}, out double max{m.Name}");
+        foreach (string c in categories)
+            sb.Append($", out int min{c}, out int max{c}");
+        sb.AppendLine(")");
+        sb.AppendLine("    {");
+        foreach (var m in metrics)
+            sb.AppendLine($"        min{m.Name} = max{m.Name} = 0.0;");
+        foreach (string c in categories)
+            sb.AppendLine($"        min{c} = max{c} = 0;");
+        sb.AppendLine("        using SafeFileHandle handle = File.OpenHandle(chunkFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);");
+        sb.AppendLine("        Span<byte> header = stackalloc byte[HeaderSize];");
+        sb.AppendLine("        int bytesRead = 0;");
+        sb.AppendLine("        while (bytesRead < HeaderSize)");
+        sb.AppendLine("        {");
+        sb.AppendLine("            int read = RandomAccess.Read(handle, header.Slice(bytesRead), bytesRead);");
+        sb.AppendLine("            if (read == 0) break;");
+        sb.AppendLine("            bytesRead += read;");
+        sb.AppendLine("        }");
+        sb.AppendLine("        if (bytesRead < HeaderSize) return false;");
+        sb.AppendLine("        uint magic = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(0, 4));");
+        sb.AppendLine("        uint version = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(4, 4));");
+        sb.AppendLine("        if (magic != Magic || version < 3) return false;");
+
+        if (zoneMapBytes > 0)
+        {
+            int lastColDescPos = 40 + (metrics.Length + categories.Length - 1) * 12;
+            sb.AppendLine($"        long lastColOffset = BinaryPrimitives.ReadInt64LittleEndian(header.Slice({lastColDescPos}, 8));");
+            sb.AppendLine($"        int lastColLen = BinaryPrimitives.ReadInt32LittleEndian(header.Slice({lastColDescPos + 8}, 4));");
+            sb.AppendLine("        if (lastColOffset < HeaderSize || lastColLen < 0) return false;");
+            sb.AppendLine("        long fileLength = RandomAccess.GetLength(handle);");
+            sb.AppendLine("        if (lastColOffset > fileLength || lastColLen > fileLength - lastColOffset) return false;");
+            sb.AppendLine("        long zoneMapOffset = lastColOffset + lastColLen;");
+            sb.AppendLine("        if (ZoneMapTrailerBytes > fileLength - zoneMapOffset) return false;");
+            if (zoneMapBytes <= 1024)
+            {
+                sb.AppendLine("        Span<byte> trailer = stackalloc byte[ZoneMapTrailerBytes];");
+            }
+            else
+            {
+                sb.AppendLine("        byte[] trailerArr = ArrayPool<byte>.Shared.Rent(ZoneMapTrailerBytes);");
+                sb.AppendLine("        try");
+                sb.AppendLine("        {");
+                sb.AppendLine("        Span<byte> trailer = trailerArr.AsSpan(0, ZoneMapTrailerBytes);");
+            }
+            sb.AppendLine("        int trailerRead = 0;");
+            sb.AppendLine("        while (trailerRead < ZoneMapTrailerBytes)");
+            sb.AppendLine("        {");
+            sb.AppendLine("            int read = RandomAccess.Read(handle, trailer.Slice(trailerRead), zoneMapOffset + trailerRead);");
+            sb.AppendLine("            if (read == 0) break;");
+            sb.AppendLine("            trailerRead += read;");
+            sb.AppendLine("        }");
+            sb.AppendLine("        if (trailerRead < ZoneMapTrailerBytes) return false;");
+
+            int readZmPos = 0;
+            foreach (var m in metrics)
+            {
+                sb.AppendLine($"        min{m.Name} = BinaryPrimitives.ReadDoubleLittleEndian(trailer.Slice({readZmPos}, 8));");
+                sb.AppendLine($"        max{m.Name} = BinaryPrimitives.ReadDoubleLittleEndian(trailer.Slice({readZmPos + 8}, 8));");
+                readZmPos += 16;
+            }
+            foreach (string c in categories)
+            {
+                sb.AppendLine($"        min{c} = BinaryPrimitives.ReadInt32LittleEndian(trailer.Slice({readZmPos}, 4));");
+                sb.AppendLine($"        max{c} = BinaryPrimitives.ReadInt32LittleEndian(trailer.Slice({readZmPos + 4}, 4));");
+                readZmPos += 8;
+            }
+            if (zoneMapBytes > 1024)
+            {
+                sb.AppendLine("        }");
+                sb.AppendLine("        finally { ArrayPool<byte>.Shared.Return(trailerArr); }");
+            }
+        }
         sb.AppendLine("        return true;");
         sb.AppendLine("    }");
         sb.AppendLine("}");
         sb.AppendLine();
 
         // 3. QueryBuffers
-        sb.AppendLine($"public sealed class {structName}QueryBuffers");
+        sb.AppendLine($"{vis} sealed class {prefix}QueryBuffers");
         sb.AppendLine("{");
         sb.AppendLine("    public readonly long[] Timestamps;");
         foreach (var m in metrics)
@@ -335,7 +698,7 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         foreach (string c in categories)
             sb.AppendLine($"    public readonly byte[] Compressed{c}Buffer;");
         sb.AppendLine();
-        sb.AppendLine($"    public {structName}QueryBuffers(int maxBatchSize)");
+        sb.AppendLine($"    public {prefix}QueryBuffers(int maxBatchSize)");
         sb.AppendLine("    {");
         sb.AppendLine("        if (maxBatchSize <= 0) throw new ArgumentOutOfRangeException(nameof(maxBatchSize), \"Max batch size must be greater than zero.\");");
         sb.AppendLine("        Timestamps = new long[maxBatchSize];");
@@ -353,7 +716,7 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine();
 
         // 4. QueryEngine
-        sb.AppendLine($"public static class {structName}QueryEngine");
+        sb.AppendLine($"{vis} static class {prefix}QueryEngine");
         sb.AppendLine("{");
         sb.AppendLine($"    public const int HeaderSize = {headerSize};");
         sb.AppendLine();
@@ -374,28 +737,28 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             int mOffsetPos = 40 + mIdx * 12;
 
             sb.AppendLine();
-            sb.AppendLine($"    public static double GetAverage{mName}(string chunkFilePath, {structName}QueryBuffers buffers)");
+            sb.AppendLine($"    public static double GetAverage{mName}(string chunkFilePath, {prefix}QueryBuffers buffers)");
             sb.AppendLine("    {");
             sb.AppendLine($"        return GetAverage{mName}(chunkFilePath, long.MinValue, long.MaxValue, buffers);");
             sb.AppendLine("    }");
 
             sb.AppendLine();
-            sb.AppendLine($"    public static double GetAverage{mName}(string chunkFilePath, long startTimestamp, long endTimestamp, {structName}QueryBuffers buffers)");
+            sb.AppendLine($"    public static double GetAverage{mName}(string chunkFilePath, long startTimestamp, long endTimestamp, {prefix}QueryBuffers buffers)");
             sb.AppendLine("    {");
             sb.AppendLine("        ArgumentNullException.ThrowIfNull(buffers);");
-            sb.AppendLine($"        var (sum, count) = {unfilteredHelper}(chunkFilePath, {mOffsetPos}, buffers.{mName}s, buffers.Compressed{mName}Buffer, buffers, startTimestamp, endTimestamp);");
+            sb.AppendLine($"        var (sum, count) = {unfilteredHelper}(chunkFilePath, {mOffsetPos}, buffers.{mName}s, buffers, startTimestamp, endTimestamp);");
             sb.AppendLine("        return count == 0 ? 0.0 : sum / count;");
             sb.AppendLine("    }");
 
             sb.AppendLine();
-            sb.AppendLine($"    public static double GetAverage{mName}InDirectory(string chunksDirectory, long startTimestamp, long endTimestamp, {structName}QueryBuffers buffers)");
+            sb.AppendLine($"    public static double GetAverage{mName}InDirectory(string chunksDirectory, long startTimestamp, long endTimestamp, {prefix}QueryBuffers buffers)");
             sb.AppendLine("    {");
             sb.AppendLine("        ArgumentNullException.ThrowIfNull(buffers);");
             sb.AppendLine("        double totalSum = 0.0;");
             sb.AppendLine("        long totalCount = 0;");
             sb.AppendLine("        foreach (string chunkFile in Directory.EnumerateFiles(chunksDirectory, \"*.glacier\"))");
             sb.AppendLine("        {");
-            sb.AppendLine($"            var (sum, count) = {unfilteredHelper}(chunkFile, {mOffsetPos}, buffers.{mName}s, buffers.Compressed{mName}Buffer, buffers, startTimestamp, endTimestamp);");
+            sb.AppendLine($"            var (sum, count) = {unfilteredHelper}(chunkFile, {mOffsetPos}, buffers.{mName}s, buffers, startTimestamp, endTimestamp);");
             sb.AppendLine("            totalSum += sum;");
             sb.AppendLine("            totalCount += count;");
             sb.AppendLine("        }");
@@ -408,28 +771,28 @@ public sealed class ChronoGenerator : IIncrementalGenerator
                 int cOffsetPos = 40 + (metrics.Length + cIdx) * 12;
 
                 sb.AppendLine();
-                sb.AppendLine($"    public static double GetAverage{mName}For{c}(string chunkFilePath, int target{c}, {structName}QueryBuffers buffers)");
+                sb.AppendLine($"    public static double GetAverage{mName}For{c}(string chunkFilePath, int target{c}, {prefix}QueryBuffers buffers)");
                 sb.AppendLine("    {");
                 sb.AppendLine($"        return GetAverage{mName}For{c}(chunkFilePath, target{c}, long.MinValue, long.MaxValue, buffers);");
                 sb.AppendLine("    }");
 
                 sb.AppendLine();
-                sb.AppendLine($"    public static double GetAverage{mName}For{c}(string chunkFilePath, int target{c}, long startTimestamp, long endTimestamp, {structName}QueryBuffers buffers)");
+                sb.AppendLine($"    public static double GetAverage{mName}For{c}(string chunkFilePath, int target{c}, long startTimestamp, long endTimestamp, {prefix}QueryBuffers buffers)");
                 sb.AppendLine("    {");
                 sb.AppendLine("        ArgumentNullException.ThrowIfNull(buffers);");
-                sb.AppendLine($"        var (sum, count) = {filteredHelper}(chunkFilePath, {mOffsetPos}, buffers.{mName}s, buffers.Compressed{mName}Buffer, {cOffsetPos}, buffers.{c}s, buffers.Compressed{c}Buffer, target{c}, buffers, startTimestamp, endTimestamp);");
+                sb.AppendLine($"        var (sum, count) = {filteredHelper}(chunkFilePath, {mOffsetPos}, buffers.{mName}s, {cOffsetPos}, buffers.{c}s, target{c}, buffers, startTimestamp, endTimestamp);");
                 sb.AppendLine("        return count == 0 ? 0.0 : sum / count;");
                 sb.AppendLine("    }");
 
                 sb.AppendLine();
-                sb.AppendLine($"    public static double GetAverage{mName}For{c}InDirectory(string chunksDirectory, int target{c}, long startTimestamp, long endTimestamp, {structName}QueryBuffers buffers)");
+                sb.AppendLine($"    public static double GetAverage{mName}For{c}InDirectory(string chunksDirectory, int target{c}, long startTimestamp, long endTimestamp, {prefix}QueryBuffers buffers)");
                 sb.AppendLine("    {");
                 sb.AppendLine("        ArgumentNullException.ThrowIfNull(buffers);");
                 sb.AppendLine("        double totalSum = 0.0;");
                 sb.AppendLine("        long totalCount = 0;");
                 sb.AppendLine("        foreach (string chunkFile in Directory.EnumerateFiles(chunksDirectory, \"*.glacier\"))");
                 sb.AppendLine("        {");
-                sb.AppendLine($"            var (sum, count) = {filteredHelper}(chunkFile, {mOffsetPos}, buffers.{mName}s, buffers.Compressed{mName}Buffer, {cOffsetPos}, buffers.{c}s, buffers.Compressed{c}Buffer, target{c}, buffers, startTimestamp, endTimestamp);");
+                sb.AppendLine($"            var (sum, count) = {filteredHelper}(chunkFile, {mOffsetPos}, buffers.{mName}s, {cOffsetPos}, buffers.{c}s, target{c}, buffers, startTimestamp, endTimestamp);");
                 sb.AppendLine("            totalSum += sum;");
                 sb.AppendLine("            totalCount += count;");
                 sb.AppendLine("        }");
@@ -438,16 +801,22 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             }
         }
 
-        // Emit ValidateAndReadHeader
+        // Emit ValidateAndReadHeader (supports v2 and v3)
         sb.AppendLine();
         sb.AppendLine("    private static void ValidateAndReadHeader(SafeFileHandle handle, Span<byte> header, out int rowCount, out long minTimestamp, out long maxTimestamp)");
         sb.AppendLine("    {");
-        sb.AppendLine("        int bytesRead = RandomAccess.Read(handle, header, 0);");
+        sb.AppendLine("        int bytesRead = 0;");
+        sb.AppendLine("        while (bytesRead < header.Length)");
+        sb.AppendLine("        {");
+        sb.AppendLine("            int read = RandomAccess.Read(handle, header.Slice(bytesRead), bytesRead);");
+        sb.AppendLine("            if (read == 0) break;");
+        sb.AppendLine("            bytesRead += read;");
+        sb.AppendLine("        }");
         sb.AppendLine("        if (bytesRead < 12) throw new InvalidDataException(\"Invalid file format: Truncated header.\");");
         sb.AppendLine("        uint magic = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(0, 4));");
-        sb.AppendLine($"        if (magic != {structName}Compactor.Magic) throw new InvalidDataException(\"Invalid file format: Magic bytes mismatch.\");");
+        sb.AppendLine($"        if (magic != {prefix}Compactor.Magic) throw new InvalidDataException(\"Invalid file format: Magic bytes mismatch.\");");
         sb.AppendLine("        uint version = BinaryPrimitives.ReadUInt32LittleEndian(header.Slice(4, 4));");
-        sb.AppendLine($"        if (version != {structName}Compactor.FormatVersion || bytesRead < HeaderSize) throw new InvalidDataException($\"Unsupported or truncated .glacier header version: {{version}}.\");");
+        sb.AppendLine("        if ((version != 2 && version != 3) || bytesRead < HeaderSize) throw new InvalidDataException($\"Unsupported or truncated .glacier header version: {version}.\");");
         sb.AppendLine("        rowCount = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(8, 4));");
         sb.AppendLine("        minTimestamp = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(12, 8));");
         sb.AppendLine("        maxTimestamp = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(20, 8));");
@@ -457,15 +826,15 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         {
             if (hasFloatMetric)
             {
-                AppendUnfilteredScanner(sb, structName, isDouble: false);
+                AppendUnfilteredScanner(sb, prefix, isDouble: false);
                 if (categories.Length > 0)
-                    AppendFilteredScanner(sb, structName, isDouble: false);
+                    AppendFilteredScanner(sb, prefix, isDouble: false);
             }
             if (hasDoubleMetric)
             {
-                AppendUnfilteredScanner(sb, structName, isDouble: true);
+                AppendUnfilteredScanner(sb, prefix, isDouble: true);
                 if (categories.Length > 0)
-                    AppendFilteredScanner(sb, structName, isDouble: true);
+                    AppendFilteredScanner(sb, prefix, isDouble: true);
             }
 
             sb.AppendLine();
@@ -494,21 +863,21 @@ public sealed class ChronoGenerator : IIncrementalGenerator
 
         sb.AppendLine("}");
 
-        context.AddSource($"{structName}_Generated.g.cs", SourceText.From(sb.ToString(), Encoding.UTF8));
+        context.AddSource(model.HintName, SourceText.From(sb.ToString(), Encoding.UTF8));
     }
 
-    private static void AppendUnfilteredScanner(StringBuilder sb, string structName, bool isDouble)
+    private static void AppendUnfilteredScanner(StringBuilder sb, string prefix, bool isDouble)
     {
         string clrType = isDouble ? "double" : "float";
         string methodSuffix = isDouble ? "Double" : string.Empty;
+        string alpDecompressMethod = isDouble ? "DecompressDouble" : "DecompressFloat";
 
         sb.AppendLine();
         sb.AppendLine($"    private static (double Sum, long Count) ScanChunkUnfiltered{methodSuffix}(");
         sb.AppendLine("        string chunkFilePath,");
         sb.AppendLine("        int metricDescriptorPos,");
         sb.AppendLine($"        {clrType}[] metricArray,");
-        sb.AppendLine("        byte[] compressedMetricBuffer,");
-        sb.AppendLine($"        {structName}QueryBuffers buffers,");
+        sb.AppendLine($"        {prefix}QueryBuffers buffers,");
         sb.AppendLine("        long startTimestamp,");
         sb.AppendLine("        long endTimestamp)");
         sb.AppendLine("    {");
@@ -527,30 +896,31 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine("        long metricOffset = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(metricDescriptorPos, 8));");
         sb.AppendLine("        int metricLen = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(metricDescriptorPos + 8, 4));");
         sb.AppendLine();
-        sb.AppendLine("        using var mmf = MemoryMappedFile.CreateFromFile(handle, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);");
+        sb.AppendLine("        long fileLength = RandomAccess.GetLength(handle);");
+        sb.AppendLine("        using var region = new MappedFileRegion(handle, fileLength, HeaderSize);");
         sb.AppendLine("        int startIndex = 0;");
         sb.AppendLine("        int endIndex = rowCount;");
         sb.AppendLine("        if (!(minTimestamp >= startTimestamp && maxTimestamp <= endTimestamp))");
         sb.AppendLine("        {");
-        sb.AppendLine("            if ((uint)tsLen > (uint)buffers.CompressedTimestampBuffer.Length) throw new InvalidDataException(\"Invalid compressed timestamp length.\");");
-        sb.AppendLine("            using (var tsAccessor = mmf.CreateViewAccessor(tsOffset, tsLen, MemoryMappedFileAccess.Read))");
-        sb.AppendLine("            {");
-        sb.AppendLine("                tsAccessor.ReadArray(0, buffers.CompressedTimestampBuffer, 0, tsLen);");
-        sb.AppendLine("            }");
+        sb.AppendLine("            ReadOnlySpan<byte> tsSlice = region.GetSlice(tsOffset, tsLen);");
         sb.AppendLine("            Span<long> timestamps = buffers.Timestamps.AsSpan(0, rowCount);");
-        sb.AppendLine("            TimestampCompressor.Decompress(buffers.CompressedTimestampBuffer.AsSpan(0, tsLen), timestamps);");
+        sb.AppendLine("            TimestampCompressor.Decompress(tsSlice, timestamps);");
         sb.AppendLine("            startIndex = LowerBound(timestamps, startTimestamp);");
         sb.AppendLine("            endIndex = UpperBound(timestamps, endTimestamp);");
         sb.AppendLine("            if (endIndex <= startIndex) return (0.0, 0);");
         sb.AppendLine("        }");
         sb.AppendLine();
-        sb.AppendLine("        if ((uint)metricLen > (uint)compressedMetricBuffer.Length) throw new InvalidDataException(\"Invalid compressed metric length.\");");
-        sb.AppendLine("        using (var metricAccessor = mmf.CreateViewAccessor(metricOffset, metricLen, MemoryMappedFileAccess.Read))");
-        sb.AppendLine("        {");
-        sb.AppendLine("            metricAccessor.ReadArray(0, compressedMetricBuffer, 0, metricLen);");
-        sb.AppendLine("        }");
+        sb.AppendLine("        ReadOnlySpan<byte> compressedMetricSlice = region.GetSlice(metricOffset, metricLen);");
         sb.AppendLine($"        Span<{clrType}> metricSpan = metricArray.AsSpan(0, rowCount);");
-        sb.AppendLine("        GorillaCompressor.Decompress(compressedMetricBuffer.AsSpan(0, metricLen), metricSpan);");
+        sb.AppendLine("        if (metricLen >= AlpCompressor.HeaderSize &&");
+        sb.AppendLine("            BinaryPrimitives.ReadUInt32LittleEndian(compressedMetricSlice.Slice(0, 4)) == AlpCompressor.Magic)");
+        sb.AppendLine("        {");
+        sb.AppendLine($"            AlpCompressor.{alpDecompressMethod}(compressedMetricSlice, metricSpan);");
+        sb.AppendLine("        }");
+        sb.AppendLine("        else");
+        sb.AppendLine("        {");
+        sb.AppendLine("            GorillaCompressor.Decompress(compressedMetricSlice, metricSpan);");
+        sb.AppendLine("        }");
         sb.AppendLine($"        return AggregateUnfilteredSimd{methodSuffix}(metricSpan.Slice(startIndex, endIndex - startIndex));");
         sb.AppendLine("    }");
 
@@ -592,22 +962,21 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine("    }");
     }
 
-    private static void AppendFilteredScanner(StringBuilder sb, string structName, bool isDouble)
+    private static void AppendFilteredScanner(StringBuilder sb, string prefix, bool isDouble)
     {
         string clrType = isDouble ? "double" : "float";
         string methodSuffix = isDouble ? "Double" : string.Empty;
+        string alpDecompressMethod = isDouble ? "DecompressDouble" : "DecompressFloat";
 
         sb.AppendLine();
         sb.AppendLine($"    private static (double Sum, long Count) ScanChunkFiltered{methodSuffix}(");
         sb.AppendLine("        string chunkFilePath,");
         sb.AppendLine("        int metricDescriptorPos,");
         sb.AppendLine($"        {clrType}[] metricArray,");
-        sb.AppendLine("        byte[] compressedMetricBuffer,");
         sb.AppendLine("        int catDescriptorPos,");
         sb.AppendLine("        int[] catArray,");
-        sb.AppendLine("        byte[] compressedCatBuffer,");
         sb.AppendLine("        int targetCategory,");
-        sb.AppendLine($"        {structName}QueryBuffers buffers,");
+        sb.AppendLine($"        {prefix}QueryBuffers buffers,");
         sb.AppendLine("        long startTimestamp,");
         sb.AppendLine("        long endTimestamp)");
         sb.AppendLine("    {");
@@ -628,38 +997,35 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine("        long catOffset = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(catDescriptorPos, 8));");
         sb.AppendLine("        int catLen = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(catDescriptorPos + 8, 4));");
         sb.AppendLine();
-        sb.AppendLine("        using var mmf = MemoryMappedFile.CreateFromFile(handle, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, leaveOpen: true);");
+        sb.AppendLine("        long fileLength = RandomAccess.GetLength(handle);");
+        sb.AppendLine("        using var region = new MappedFileRegion(handle, fileLength, HeaderSize);");
         sb.AppendLine("        int startIndex = 0;");
         sb.AppendLine("        int endIndex = rowCount;");
         sb.AppendLine("        if (!(minTimestamp >= startTimestamp && maxTimestamp <= endTimestamp))");
         sb.AppendLine("        {");
-        sb.AppendLine("            if ((uint)tsLen > (uint)buffers.CompressedTimestampBuffer.Length) throw new InvalidDataException(\"Invalid compressed timestamp length.\");");
-        sb.AppendLine("            using (var tsAccessor = mmf.CreateViewAccessor(tsOffset, tsLen, MemoryMappedFileAccess.Read))");
-        sb.AppendLine("            {");
-        sb.AppendLine("                tsAccessor.ReadArray(0, buffers.CompressedTimestampBuffer, 0, tsLen);");
-        sb.AppendLine("            }");
+        sb.AppendLine("            ReadOnlySpan<byte> tsSlice = region.GetSlice(tsOffset, tsLen);");
         sb.AppendLine("            Span<long> timestamps = buffers.Timestamps.AsSpan(0, rowCount);");
-        sb.AppendLine("            TimestampCompressor.Decompress(buffers.CompressedTimestampBuffer.AsSpan(0, tsLen), timestamps);");
+        sb.AppendLine("            TimestampCompressor.Decompress(tsSlice, timestamps);");
         sb.AppendLine("            startIndex = LowerBound(timestamps, startTimestamp);");
         sb.AppendLine("            endIndex = UpperBound(timestamps, endTimestamp);");
         sb.AppendLine("            if (endIndex <= startIndex) return (0.0, 0);");
         sb.AppendLine("        }");
         sb.AppendLine();
-        sb.AppendLine("        if ((uint)metricLen > (uint)compressedMetricBuffer.Length) throw new InvalidDataException(\"Invalid compressed metric length.\");");
-        sb.AppendLine("        using (var metricAccessor = mmf.CreateViewAccessor(metricOffset, metricLen, MemoryMappedFileAccess.Read))");
-        sb.AppendLine("        {");
-        sb.AppendLine("            metricAccessor.ReadArray(0, compressedMetricBuffer, 0, metricLen);");
-        sb.AppendLine("        }");
-        sb.AppendLine("        if ((uint)catLen > (uint)compressedCatBuffer.Length) throw new InvalidDataException(\"Invalid compressed category length.\");");
-        sb.AppendLine("        using (var catAccessor = mmf.CreateViewAccessor(catOffset, catLen, MemoryMappedFileAccess.Read))");
-        sb.AppendLine("        {");
-        sb.AppendLine("            catAccessor.ReadArray(0, compressedCatBuffer, 0, catLen);");
-        sb.AppendLine("        }");
+        sb.AppendLine("        ReadOnlySpan<byte> compressedMetricSlice = region.GetSlice(metricOffset, metricLen);");
+        sb.AppendLine("        ReadOnlySpan<byte> compressedCatSlice = region.GetSlice(catOffset, catLen);");
         sb.AppendLine();
         sb.AppendLine($"        Span<{clrType}> metricSpan = metricArray.AsSpan(0, rowCount);");
         sb.AppendLine("        Span<int> catSpan = catArray.AsSpan(0, rowCount);");
-        sb.AppendLine("        GorillaCompressor.Decompress(compressedMetricBuffer.AsSpan(0, metricLen), metricSpan);");
-        sb.AppendLine("        IntegerRleCompressor.Decompress(compressedCatBuffer.AsSpan(0, catLen), catSpan);");
+        sb.AppendLine("        if (metricLen >= AlpCompressor.HeaderSize &&");
+        sb.AppendLine("            BinaryPrimitives.ReadUInt32LittleEndian(compressedMetricSlice.Slice(0, 4)) == AlpCompressor.Magic)");
+        sb.AppendLine("        {");
+        sb.AppendLine($"            AlpCompressor.{alpDecompressMethod}(compressedMetricSlice, metricSpan);");
+        sb.AppendLine("        }");
+        sb.AppendLine("        else");
+        sb.AppendLine("        {");
+        sb.AppendLine("            GorillaCompressor.Decompress(compressedMetricSlice, metricSpan);");
+        sb.AppendLine("        }");
+        sb.AppendLine("        IntegerRleCompressor.Decompress(compressedCatSlice, catSpan);");
         sb.AppendLine();
         sb.AppendLine("        int sliceLen = endIndex - startIndex;");
         sb.AppendLine($"        return AggregateFilteredSimd{methodSuffix}(metricSpan.Slice(startIndex, sliceLen), catSpan.Slice(startIndex, sliceLen), targetCategory);");
@@ -771,50 +1137,77 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         public override int GetHashCode() => unchecked(Name.GetHashCode() * 31 + (IsDouble ? 1 : 0));
     }
 
-    private sealed class InvalidMetricModel : IEquatable<InvalidMetricModel>
+    private sealed class DiagnosticModel : IEquatable<DiagnosticModel>
     {
-        public string Name { get; }
-        public string TypeName { get; }
+        public string RuleId { get; }
+        public string? Arg0 { get; }
+        public string? Arg1 { get; }
+        public string? Arg2 { get; }
         public Location? Location { get; }
 
-        public InvalidMetricModel(string name, string typeName, Location? location)
+        public DiagnosticModel(string ruleId, string? arg0, string? arg1, string? arg2, Location? location)
         {
-            Name = name;
-            TypeName = typeName;
+            RuleId = ruleId;
+            Arg0 = arg0;
+            Arg1 = arg1;
+            Arg2 = arg2;
             Location = location;
         }
 
-        public bool Equals(InvalidMetricModel? other) =>
-            other is not null && Name == other.Name && TypeName == other.TypeName;
+        public bool Equals(DiagnosticModel? other) =>
+            other is not null &&
+            RuleId == other.RuleId &&
+            Arg0 == other.Arg0 &&
+            Arg1 == other.Arg1 &&
+            Arg2 == other.Arg2;
 
-        public override bool Equals(object? obj) => Equals(obj as InvalidMetricModel);
+        public override bool Equals(object? obj) => Equals(obj as DiagnosticModel);
 
-        public override int GetHashCode() => unchecked(Name.GetHashCode() * 31 + TypeName.GetHashCode());
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                int hash = RuleId.GetHashCode();
+                hash = hash * 31 + (Arg0?.GetHashCode() ?? 0);
+                hash = hash * 31 + (Arg1?.GetHashCode() ?? 0);
+                hash = hash * 31 + (Arg2?.GetHashCode() ?? 0);
+                return hash;
+            }
+        }
     }
 
     private sealed class ChronoTableModel : IEquatable<ChronoTableModel>
     {
-        public string StructName { get; }
+        public string RowTypeRef { get; }
+        public string GeneratedPrefix { get; }
+        public string HintName { get; }
         public string Namespace { get; }
+        public bool IsPublic { get; }
         public string TimestampField { get; }
         public ImmutableArray<MetricFieldModel> Metrics { get; }
         public ImmutableArray<string> Categories { get; }
-        public ImmutableArray<InvalidMetricModel> InvalidMetrics { get; }
+        public ImmutableArray<DiagnosticModel> Diagnostics { get; }
 
         public ChronoTableModel(
-            string structName,
+            string rowTypeRef,
+            string generatedPrefix,
+            string hintName,
             string ns,
+            bool isPublic,
             string timestampField,
             ImmutableArray<MetricFieldModel> metrics,
             ImmutableArray<string> categories,
-            ImmutableArray<InvalidMetricModel> invalidMetrics)
+            ImmutableArray<DiagnosticModel> diagnostics)
         {
-            StructName = structName;
+            RowTypeRef = rowTypeRef;
+            GeneratedPrefix = generatedPrefix;
+            HintName = hintName;
             Namespace = ns;
+            IsPublic = isPublic;
             TimestampField = timestampField;
             Metrics = metrics;
             Categories = categories;
-            InvalidMetrics = invalidMetrics;
+            Diagnostics = diagnostics;
         }
 
         public bool Equals(ChronoTableModel? other)
@@ -822,12 +1215,15 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             if (other is null) return false;
             if (ReferenceEquals(this, other)) return true;
 
-            return StructName == other.StructName &&
+            return RowTypeRef == other.RowTypeRef &&
+                   GeneratedPrefix == other.GeneratedPrefix &&
+                   HintName == other.HintName &&
                    Namespace == other.Namespace &&
+                   IsPublic == other.IsPublic &&
                    TimestampField == other.TimestampField &&
                    Metrics.SequenceEqual(other.Metrics) &&
                    Categories.SequenceEqual(other.Categories) &&
-                   InvalidMetrics.SequenceEqual(other.InvalidMetrics);
+                   Diagnostics.SequenceEqual(other.Diagnostics);
         }
 
         public override bool Equals(object? obj) => Equals(obj as ChronoTableModel);
@@ -837,12 +1233,15 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             unchecked
             {
                 int hash = 17;
-                hash = hash * 31 + StructName.GetHashCode();
+                hash = hash * 31 + RowTypeRef.GetHashCode();
+                hash = hash * 31 + GeneratedPrefix.GetHashCode();
+                hash = hash * 31 + HintName.GetHashCode();
                 hash = hash * 31 + Namespace.GetHashCode();
+                hash = hash * 31 + (IsPublic ? 1 : 0);
                 hash = hash * 31 + TimestampField.GetHashCode();
                 foreach (var m in Metrics) hash = hash * 31 + m.GetHashCode();
                 foreach (string c in Categories) hash = hash * 31 + c.GetHashCode();
-                foreach (var inv in InvalidMetrics) hash = hash * 31 + inv.GetHashCode();
+                foreach (var d in Diagnostics) hash = hash * 31 + d.GetHashCode();
                 return hash;
             }
         }

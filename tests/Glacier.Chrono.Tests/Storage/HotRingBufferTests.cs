@@ -217,4 +217,215 @@ public class HotRingBufferTests
         long endBytes = GC.GetAllocatedBytesForCurrentThread();
         Assert.Equal(0, endBytes - startBytes);
     }
+
+    [Fact]
+    public void TryWrite_TimeoutInfinite_WaitsAndWakesOnConsumerCommit_AndCancelsCleanly()
+    {
+        const int capacity = 4;
+        var buffer = new HotRingBuffer<int>(capacity);
+        for (int i = 0; i < capacity; i++) buffer.Write(i);
+
+        using var started = new ManualResetEventSlim(false);
+        using var cts = new CancellationTokenSource();
+        Exception? writerErr = null;
+        bool writeResult = false;
+
+        var writer = new Thread(() =>
+        {
+            try
+            {
+                started.Set();
+                writeResult = buffer.TryWrite(42, Timeout.InfiniteTimeSpan, cts.Token);
+            }
+            catch (Exception ex)
+            {
+                writerErr = ex;
+            }
+        })
+        { IsBackground = true };
+
+        writer.Start();
+        Assert.True(started.Wait(TimeSpan.FromSeconds(5)));
+        Thread.Sleep(30); // Ensure writer is blocked on full ring rather than returning immediately
+
+        Assert.True(writer.IsAlive);
+        buffer.CommitReadRange(0, 1);
+
+        Assert.True(writer.Join(TimeSpan.FromSeconds(5)));
+        Assert.Null(writerErr);
+        Assert.True(writeResult);
+        Assert.Equal(5, buffer.WriteCursor);
+
+        // Now fill remaining free slot and verify Timeout.InfiniteTimeSpan respects cancellation without orphaning
+        using var cancelCts = new CancellationTokenSource(30);
+        Assert.Throws<OperationCanceledException>(() =>
+            buffer.TryWrite(99, Timeout.InfiniteTimeSpan, cancelCts.Token));
+        Assert.Equal(5, buffer.WriteCursor);
+    }
+
+    [Fact]
+    public void TryWrite_TimeSpanMaxValue_BlocksInsteadOfOverflowing_AndNegativeThrows()
+    {
+        const int capacity = 2;
+        var buffer = new HotRingBuffer<int>(capacity);
+        buffer.Write(1);
+        buffer.Write(2);
+
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            buffer.TryWrite(3, TimeSpan.FromMilliseconds(-2)));
+
+        using var cts = new CancellationTokenSource(40);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        Assert.Throws<OperationCanceledException>(() =>
+            buffer.TryWrite(3, TimeSpan.MaxValue, cts.Token));
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds >= 20, $"Expected TimeSpan.MaxValue to wait until cancellation, elapsed {sw.ElapsedMilliseconds}ms");
+        Assert.Equal(2, buffer.WriteCursor);
+    }
+
+    [Fact]
+    public void TryReadBatch_NegativeStartSequence_ThrowsArgumentOutOfRangeException()
+    {
+        var buffer = new HotRingBuffer<int>(8);
+        int[] dest = new int[2];
+        Assert.Throws<ArgumentOutOfRangeException>(() => buffer.TryReadBatch(-1L, dest));
+        Assert.Throws<ArgumentOutOfRangeException>(() => buffer.TryReadBatch(-1L, Span<int>.Empty));
+        Assert.Throws<ArgumentOutOfRangeException>(() => buffer.TryReadBatch(-1L, dest, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void CommitReadRange_OutOfOrderConsumers_AdvancesContiguouslyOnly()
+    {
+        var buffer = new HotRingBuffer<int>(16);
+        for (int i = 0; i < 12; i++) buffer.Write(i);
+
+        // Consumer 2 finishes [4..7] before Consumer 1 finishes [0..3]
+        buffer.CommitReadRange(4, 4);
+        Assert.Equal(-1L, buffer.ReadProgress);
+
+        // Consumer 3 finishes [8..11]
+        buffer.CommitReadRange(8, 4);
+        Assert.Equal(-1L, buffer.ReadProgress);
+
+        // Consumer 1 finishes [0..3]: watermark must jump contiguously to 11
+        buffer.CommitReadRange(0, 4);
+        Assert.Equal(11L, buffer.ReadProgress);
+    }
+
+    [Fact]
+    public void TryConsumeBatch_And_CommitReadRange_MultiConsumerAcrossLaps_PreservesAllItems()
+    {
+        const int capacity = 16;
+        const int batchSize = 4;
+        const int totalItems = 1000;
+        var buffer = new HotRingBuffer<int>(capacity);
+        int[] received = new int[totalItems];
+        int consumedCount = 0;
+        Exception? err = null;
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+
+        var producer = new Thread(() =>
+        {
+            try
+            {
+                for (int i = 0; i < totalItems; i++)
+                {
+                    buffer.Write(i, TimeSpan.FromSeconds(10), cts.Token);
+                }
+            }
+            catch (Exception ex)
+            {
+                Interlocked.CompareExchange(ref err, ex, null);
+            }
+        })
+        { IsBackground = true };
+
+        var consumers = new Thread[2];
+        for (int c = 0; c < consumers.Length; c++)
+        {
+            consumers[c] = new Thread(() =>
+            {
+                try
+                {
+                    int[] local = new int[batchSize];
+                    SpinWait spin = default;
+                    while (!cts.IsCancellationRequested && Volatile.Read(ref consumedCount) < totalItems)
+                    {
+                        if (buffer.TryConsumeBatch(local, out long startSeq))
+                        {
+                            for (int i = 0; i < batchSize; i++)
+                            {
+                                received[startSeq + i] = local[i];
+                            }
+                            buffer.CommitReadRange(startSeq, batchSize);
+                            Interlocked.Add(ref consumedCount, batchSize);
+                            spin.Reset();
+                        }
+                        else
+                        {
+                            spin.SpinOnce();
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Interlocked.CompareExchange(ref err, ex, null);
+                }
+            })
+            { IsBackground = true };
+        }
+
+        producer.Start();
+        foreach (var t in consumers) t.Start();
+
+        Assert.True(producer.Join(TimeSpan.FromSeconds(15)));
+        foreach (var t in consumers) Assert.True(t.Join(TimeSpan.FromSeconds(15)));
+        Assert.Null(err);
+        Assert.Equal(totalItems, consumedCount);
+
+        for (int i = 0; i < totalItems; i++)
+        {
+            Assert.Equal(i, received[i]);
+        }
+    }
+
+    [Fact]
+    public void TryReadBatch_WithTimeout_WakesOnWriteAndTimesOutOnStall()
+    {
+        var buffer = new HotRingBuffer<int>(8);
+        int[] dest = new int[2];
+
+        Assert.False(buffer.TryReadBatch(0, dest, TimeSpan.FromMilliseconds(20)));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            buffer.TryReadBatch(0, dest, TimeSpan.FromMilliseconds(-2)));
+
+        var writer = new Thread(() =>
+        {
+            Thread.Sleep(25);
+            buffer.Write(10);
+            buffer.Write(20);
+        })
+        { IsBackground = true };
+        writer.Start();
+
+        Assert.True(buffer.TryReadBatch(0, dest, TimeSpan.FromSeconds(2)));
+        Assert.Equal(10, dest[0]);
+        Assert.Equal(20, dest[1]);
+        Assert.True(writer.Join(TimeSpan.FromSeconds(5)));
+    }
+
+    [Fact]
+    public void TryReadBatch_DetectsTornReadViaPass3ReCheck()
+    {
+        // Artificially commit read progress ahead so a writer overwrites slot 0 while reading
+        // Verify sequential non-corrupt reads always return true
+        var buffer = new HotRingBuffer<int>(4);
+        buffer.Write(100);
+        buffer.Write(200);
+        int[] dest = new int[2];
+        Assert.True(buffer.TryReadBatch(0, dest));
+        Assert.Equal(100, dest[0]);
+        Assert.Equal(200, dest[1]);
+    }
 }

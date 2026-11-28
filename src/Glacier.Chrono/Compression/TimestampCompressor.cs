@@ -2,12 +2,17 @@ using System;
 
 namespace Glacier.Chrono.Compression;
 
+/// <summary>
+/// Delta-of-Delta (DoD) compressor and decompressor for 64-bit integer timestamps.
+/// </summary>
 public static class TimestampCompressor
 {
     /// <summary>
     /// Compresses a span of 64-bit integer timestamps using Delta-of-Delta (DoD) compression.
     /// Returns the number of bytes written to the destination buffer.
     /// </summary>
+    /// <param name="values">Input 64-bit timestamps.</param>
+    /// <param name="destination">Output buffer receiving compressed bytes.</param>
     public static int Compress(ReadOnlySpan<long> values, Span<byte> destination)
     {
         if (values.IsEmpty) return 0;
@@ -91,6 +96,8 @@ public static class TimestampCompressor
     /// Decompresses a buffer of bytes into a span of 64-bit integer timestamps.
     /// Returns the number of timestamps successfully decompressed.
     /// </summary>
+    /// <param name="source">Compressed byte buffer.</param>
+    /// <param name="destination">Output span sized to the expected number of timestamps.</param>
     public static int Decompress(ReadOnlySpan<byte> source, Span<long> destination)
     {
         if (destination.IsEmpty) return 0;

@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Security.Cryptography;
 using Glacier.Chrono.Compression;
@@ -284,5 +285,117 @@ public class AlpCompressorTests
         float[] dest = new float[10];
 
         Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressFloat(badMagic, dest));
+    }
+
+    [Fact]
+    public void ReadHeader_TooShort_ThrowsInvalidDataException()
+    {
+        byte[] shortBuf = new byte[AlpCompressor.HeaderSize - 1];
+        Assert.Throws<InvalidDataException>(() =>
+            AlpCompressor.ReadHeader(shortBuf, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _, out _));
+    }
+
+    [Fact]
+    public void DecompressFloat_CorruptBoundsAndExceptionIndices_ThrowInvalidDataException()
+    {
+        float[] src = [1.5f, 2.5f, 3.5f, 1.0f / 3.0f];
+        byte[] valid = new byte[AlpCompressor.GetMaxCompressedLength(src.Length, sizeof(float))];
+        int written = AlpCompressor.CompressFloat(src, valid, out int exCount);
+        Assert.True(exCount >= 1);
+        float[] dest = new float[src.Length];
+
+        // 1. exp > 18
+        byte[] badExp = valid.AsSpan(0, written).ToArray();
+        badExp[0x05] = 19;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressFloat(badExp, dest));
+
+        // 2. bitWidth > 64
+        byte[] badBw = valid.AsSpan(0, written).ToArray();
+        badBw[0x06] = 65;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressFloat(badBw, dest));
+
+        // 3. exCount > count
+        byte[] badExCount = valid.AsSpan(0, written).ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(badExCount.AsSpan(0x0C, 2), (ushort)(src.Length + 1));
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressFloat(badExCount, dest));
+
+        // 4. exIndices[k] >= count
+        byte[] badExIdx = valid.AsSpan(0, written).ToArray();
+        byte bitWidth = badExIdx[0x06];
+        int packedBytes = (src.Length * bitWidth + 7) >> 3;
+        BinaryPrimitives.WriteUInt16LittleEndian(badExIdx.AsSpan(AlpCompressor.HeaderSize + packedBytes, 2), (ushort)src.Length);
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressFloat(badExIdx, dest));
+
+        // 5. Truncated stream rejected with InvalidDataException even if destination is too small
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressFloat(valid.AsSpan(0, written - 1), new float[1]));
+    }
+
+    [Fact]
+    public void DecompressDouble_CorruptBoundsAndExceptionIndices_ThrowInvalidDataException()
+    {
+        // Standard AlpDouble with exception (values outside [-1e9, 1e9] force standard AlpDouble instead of AlpRdDouble)
+        double[] stdSrc = [2_000_000_000.25, 2_000_000_000.50, Math.PI, 2_000_000_000.75];
+        byte[] stdValid = new byte[AlpCompressor.GetMaxCompressedLength(stdSrc.Length, sizeof(double))];
+        int stdWritten = AlpCompressor.CompressDouble(stdSrc, stdValid, out int stdEx);
+        Assert.Equal((byte)AlpCompressionMode.AlpDouble, stdValid[0x04]);
+        Assert.True(stdEx >= 1);
+        double[] stdDest = new double[stdSrc.Length];
+
+        byte[] badExp = stdValid.AsSpan(0, stdWritten).ToArray();
+        badExp[0x05] = 19;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badExp, stdDest));
+
+        byte[] badBw = stdValid.AsSpan(0, stdWritten).ToArray();
+        badBw[0x06] = 65;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badBw, stdDest));
+
+        byte[] badExCount = stdValid.AsSpan(0, stdWritten).ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(badExCount.AsSpan(0x0C, 2), (ushort)(stdSrc.Length + 1));
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badExCount, stdDest));
+
+        byte[] badExIdx = stdValid.AsSpan(0, stdWritten).ToArray();
+        int stdPackedBytes = (stdSrc.Length * badExIdx[0x06] + 7) >> 3;
+        BinaryPrimitives.WriteUInt16LittleEndian(badExIdx.AsSpan(AlpCompressor.HeaderSize + stdPackedBytes, 2), (ushort)stdSrc.Length);
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badExIdx, stdDest));
+
+        // AlpRdDouble with exception (large integer spread + fine decimals: bwL+bwR < standard bw)
+        double[] rdSrc = new double[64];
+        for (int i = 0; i < rdSrc.Length; i++) rdSrc[i] = ((i % 8) * 1_000_000.0) + (i * 0.000001);
+        rdSrc[3] = Math.E;
+        byte[] rdValid = new byte[AlpCompressor.GetMaxCompressedLength(rdSrc.Length, sizeof(double))];
+        int rdWritten = AlpCompressor.CompressDouble(rdSrc, rdValid, out int rdEx);
+        Assert.Equal((byte)AlpCompressionMode.AlpRdDouble, rdValid[0x04]);
+        Assert.True(rdEx >= 1);
+        double[] rdDest = new double[rdSrc.Length];
+
+        byte[] badExpR = rdValid.AsSpan(0, rdWritten).ToArray();
+        badExpR[0x07] = 19;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badExpR, rdDest));
+
+        byte[] badBwL = rdValid.AsSpan(0, rdWritten).ToArray();
+        badBwL[0x06] = 65;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badBwL, rdDest));
+
+        byte[] badBwR = rdValid.AsSpan(0, rdWritten).ToArray();
+        badBwR[0x08] = 65;
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badBwR, rdDest));
+
+        byte[] badRdExCount = rdValid.AsSpan(0, rdWritten).ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(badRdExCount.AsSpan(0x0C, 2), (ushort)(rdSrc.Length + 1));
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badRdExCount, rdDest));
+
+        byte[] badRdExIdx = rdValid.AsSpan(0, rdWritten).ToArray();
+        int packedL = (rdSrc.Length * badRdExIdx[0x06] + 7) >> 3;
+        int packedR = (rdSrc.Length * badRdExIdx[0x08] + 7) >> 3;
+        BinaryPrimitives.WriteUInt16LittleEndian(badRdExIdx.AsSpan(AlpCompressor.HeaderSize + packedL + packedR, 2), (ushort)rdSrc.Length);
+        Assert.Throws<InvalidDataException>(() => AlpCompressor.DecompressDouble(badRdExIdx, rdDest));
+    }
+
+    [Fact]
+    public void AlpCompressionCodec_NegativeOriginalCount_ThrowsArgumentOutOfRangeException()
+    {
+        var codec = new AlpCompressionCodec();
+        Assert.Throws<ArgumentOutOfRangeException>(() => codec.Decompress(ReadOnlySpan<byte>.Empty, -1));
+        Assert.Throws<ArgumentOutOfRangeException>(() => codec.DecompressDouble(ReadOnlySpan<byte>.Empty, -1));
     }
 }

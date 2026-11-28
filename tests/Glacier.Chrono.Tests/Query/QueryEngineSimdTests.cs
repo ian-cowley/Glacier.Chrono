@@ -250,4 +250,83 @@ public class QueryEngineSimdTests : IDisposable
         // Inverted range [200, 100] -> 0.0
         Assert.Equal(0.0, QueryEngine.GetAverageCpuUsage(chunk, 200L, 100L, qBuf));
     }
+
+    [Fact]
+    public void ScanChunk_CorruptColumnOffsetsAndLengths_ThrowInvalidDataException()
+    {
+        var ring = new HotRingBuffer<TelemetryRow>(16);
+        for (int i = 0; i < 8; i++)
+        {
+            ring.Write(new TelemetryRow { Timestamp = 100L + i, CpuUsage = 10f + i, MemUsage = 20f, EntityId = 1 });
+        }
+
+        string chunkDir = Path.Combine(_testDir, "corrupt_offsets");
+        var comp = new CompactorBuffers(8);
+        long seq = 0;
+        Assert.True(Compactor.CompactBatch(ring, ref seq, 8, chunkDir, comp));
+        string baseChunk = Path.Combine(chunkDir, "chunk_0.glacier");
+        byte[] raw = File.ReadAllBytes(baseChunk);
+        var qBuf = new QueryBuffers(8);
+
+        // 1. offset < HeaderSize
+        string p1 = Path.Combine(_testDir, "bad_offset_under.glacier");
+        byte[] b1 = (byte[])raw.Clone();
+        BinaryPrimitives.WriteInt64LittleEndian(b1.AsSpan(40, 8), 16L);
+        File.WriteAllBytes(p1, b1);
+        Assert.Throws<InvalidDataException>(() => QueryEngine.GetAverageCpuUsage(p1, qBuf));
+
+        // 2. negative length
+        string p2 = Path.Combine(_testDir, "bad_neg_len.glacier");
+        byte[] b2 = (byte[])raw.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(b2.AsSpan(48, 4), -5);
+        File.WriteAllBytes(p2, b2);
+        Assert.Throws<InvalidDataException>(() => QueryEngine.GetAverageCpuUsage(p2, qBuf));
+
+        // 3. offset + len > fileLength
+        string p3 = Path.Combine(_testDir, "bad_oob_len.glacier");
+        byte[] b3 = (byte[])raw.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(b3.AsSpan(48, 4), raw.Length + 100);
+        File.WriteAllBytes(p3, b3);
+        Assert.Throws<InvalidDataException>(() => QueryEngine.GetAverageCpuUsage(p3, qBuf));
+
+        // 4. long overflow (offset = long.MaxValue - 4, len = 16)
+        string p4 = Path.Combine(_testDir, "bad_long_overflow.glacier");
+        byte[] b4 = (byte[])raw.Clone();
+        BinaryPrimitives.WriteInt64LittleEndian(b4.AsSpan(40, 8), long.MaxValue - 4);
+        BinaryPrimitives.WriteInt32LittleEndian(b4.AsSpan(48, 4), 16);
+        File.WriteAllBytes(p4, b4);
+        Assert.Throws<InvalidDataException>(() => QueryEngine.GetAverageCpuUsage(p4, qBuf));
+    }
+
+    [Fact]
+    public void ScanChunk_ZeroRowCountAndEmptyMappedFileRegion_HandleSafely()
+    {
+        string zeroRowFile = Path.Combine(_testDir, "zero_rows.glacier");
+        byte[] header = new byte[Compactor.HeaderSize];
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(0, 4), Compactor.Magic);
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(4, 4), Compactor.FormatVersion);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(8, 4), 0);
+        File.WriteAllBytes(zeroRowFile, header);
+
+        var qBuf = new QueryBuffers(8);
+        Assert.Equal(0.0, QueryEngine.GetAverageCpuUsage(zeroRowFile, qBuf));
+        Assert.Equal(0.0, QueryEngine.GetAverageCpuUsageForEntity(zeroRowFile, 1, qBuf));
+
+        // Direct MappedFileRegion test on 0-byte file
+        string emptyFile = Path.Combine(_testDir, "empty.bin");
+        File.WriteAllBytes(emptyFile, Array.Empty<byte>());
+        using var handle = File.OpenHandle(emptyFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var region = new MappedFileRegion(handle, 0, 0);
+        Assert.True(region.GetSlice(0, 0).IsEmpty);
+        bool threw = false;
+        try
+        {
+            _ = region.GetSlice(0, 1);
+        }
+        catch (InvalidDataException)
+        {
+            threw = true;
+        }
+        Assert.True(threw);
+    }
 }

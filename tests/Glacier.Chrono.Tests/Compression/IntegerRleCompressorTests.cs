@@ -1,4 +1,6 @@
 using System;
+using System.Buffers.Binary;
+using System.IO;
 using Glacier.Chrono.Compression;
 using Xunit;
 
@@ -111,5 +113,62 @@ public class IntegerRleCompressorTests
 
         Assert.Equal(0, endBytes - startBytes);
         Assert.Equal(src.Length, count);
+    }
+
+    [Fact]
+    public void Decompress_NegativeTotalCount_ThrowsInvalidDataException()
+    {
+        byte[] bad = new byte[16];
+        BinaryPrimitives.WriteUInt32BigEndian(bad.AsSpan(0, 4), 0x80000001u);
+        int[] dest = new int[8];
+
+        Assert.Throws<InvalidDataException>(() => IntegerRleCompressor.Decompress(bad, dest));
+    }
+
+    [Fact]
+    public void Decompress_ZeroRunLength_ThrowsInvalidDataExceptionWithoutInfiniteLoop()
+    {
+        byte[] bad = new byte[16];
+        var writer = new BitWriter(bad);
+        writer.WriteBits(5UL, 32);  // totalCount = 5
+        writer.WriteBit(1);          // run-length entry
+        writer.WriteBits(42UL, 32); // value = 42
+        writer.WriteBits(0UL, 32);  // runLength = 0 (invalid)
+        writer.Flush();
+        int len = writer.BytesWritten;
+
+        int[] dest = new int[5];
+        Assert.Throws<InvalidDataException>(() => IntegerRleCompressor.Decompress(bad.AsSpan(0, len), dest));
+    }
+
+    [Fact]
+    public void Decompress_NegativeAndOverflowingRunLength_ThrowsInvalidDataException()
+    {
+        // 1. Negative runLength (bit 31 set)
+        byte[] negRun = new byte[16];
+        var w1 = new BitWriter(negRun);
+        w1.WriteBits(5UL, 32);
+        w1.WriteBit(1);
+        w1.WriteBits(1UL, 32);
+        w1.WriteBits(0xFFFFFFFFUL, 32);
+        w1.Flush();
+        int w1Len = w1.BytesWritten;
+
+        int[] dest = new int[5];
+        Assert.Throws<InvalidDataException>(() => IntegerRleCompressor.Decompress(negRun.AsSpan(0, w1Len), dest));
+
+        // 2. Int32 overflow on destIndex + runLength (destIndex=1, runLength=int.MaxValue)
+        byte[] overflowRun = new byte[32];
+        var w2 = new BitWriter(overflowRun);
+        w2.WriteBits(5UL, 32);
+        w2.WriteBit(0);
+        w2.WriteBits(99UL, 32);
+        w2.WriteBit(1);
+        w2.WriteBits(1UL, 32);
+        w2.WriteBits((ulong)int.MaxValue, 32);
+        w2.Flush();
+        int w2Len = w2.BytesWritten;
+
+        Assert.Throws<InvalidDataException>(() => IntegerRleCompressor.Decompress(overflowRun.AsSpan(0, w2Len), dest));
     }
 }

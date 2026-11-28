@@ -159,4 +159,70 @@ public class AosToSoaAndCompactorTests : IDisposable
         Assert.False(success);
         Assert.Equal(0, nextSeq);
     }
+
+    [Fact]
+    public void CompactBatch_AtomicWrite_LeavesZeroTmpFilesOverwritesCleanlyAndQueryIgnoresStrayTmp()
+    {
+        const int batchSize = 32;
+        var ring1 = new HotRingBuffer<TelemetryRow>(64);
+        for (int i = 0; i < batchSize; i++)
+        {
+            ring1.Write(new TelemetryRow { Timestamp = 100L + i, CpuUsage = 10.0f, MemUsage = 20.0f, EntityId = 1 });
+        }
+
+        var buffers = new CompactorBuffers(batchSize);
+        long seq1 = 0;
+        Assert.True(Compactor.CompactBatch(ring1, ref seq1, batchSize, _testDir, buffers));
+        Assert.Empty(Directory.GetFiles(_testDir, "*.tmp"));
+
+        // Overwrite chunk_0.glacier atomically with updated values
+        var ring2 = new HotRingBuffer<TelemetryRow>(64);
+        for (int i = 0; i < batchSize; i++)
+        {
+            ring2.Write(new TelemetryRow { Timestamp = 100L + i, CpuUsage = 80.0f, MemUsage = 40.0f, EntityId = 1 });
+        }
+        long seq2 = 0;
+        Assert.True(Compactor.CompactBatch(ring2, ref seq2, batchSize, _testDir, buffers));
+        Assert.Empty(Directory.GetFiles(_testDir, "*.tmp"));
+
+        // Plant a stray corrupt .tmp file in the same directory; directory queries must ignore it
+        File.WriteAllBytes(Path.Combine(_testDir, "chunk_0.glacier.stray.tmp"), new byte[] { 1, 2, 3, 4 });
+
+        var qBuf = new QueryBuffers(batchSize);
+        double avg = QueryEngine.GetAverageCpuUsageInDirectory(_testDir, long.MinValue, long.MaxValue, qBuf);
+        Assert.Equal(80.0, avg, precision: 5);
+    }
+
+    [Fact]
+    public void CompactBatch_WithUseAlpTrue_RoundTripsHighEntropyFloatsViaArrayPoolFallback()
+    {
+        const int batchSize = 128;
+        var ring = new HotRingBuffer<TelemetryRow>(256);
+        var rng = new Random(12345);
+        double expectedCpuSum = 0.0;
+
+        for (int i = 0; i < batchSize; i++)
+        {
+            // Random non-decimal floats maximize ALP exceptions so ALP output exceeds Gorilla's 6B/row buffer
+            float cpu = (float)(rng.NextDouble() * 1000.0 + 0.1234567);
+            float mem = 100.0f + i * 0.25f;
+            expectedCpuSum += cpu;
+            ring.Write(new TelemetryRow
+            {
+                Timestamp = 2000L + i,
+                CpuUsage = cpu,
+                MemUsage = mem,
+                EntityId = i % 3
+            });
+        }
+
+        var buffers = new CompactorBuffers(batchSize);
+        long nextSeq = 0;
+        Assert.True(Compactor.CompactBatch(ring, ref nextSeq, batchSize, _testDir, buffers, useAlp: true));
+
+        string chunkPath = Path.Combine(_testDir, "chunk_0.glacier");
+        var qBuf = new QueryBuffers(batchSize);
+        double actualAvg = QueryEngine.GetAverageCpuUsage(chunkPath, qBuf);
+        Assert.Equal(expectedCpuSum / batchSize, actualAvg, precision: 4);
+    }
 }

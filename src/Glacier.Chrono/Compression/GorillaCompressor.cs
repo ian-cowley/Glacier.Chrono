@@ -4,12 +4,17 @@ using System.Numerics;
 
 namespace Glacier.Chrono.Compression;
 
+/// <summary>
+/// Lossless Gorilla XOR floating-point compressor and decompressor for 32-bit and 64-bit IEEE 754 values.
+/// </summary>
 public static class GorillaCompressor
 {
     /// <summary>
     /// Compresses a span of 32-bit floating point values into a byte buffer using the Gorilla XOR algorithm.
     /// Returns the number of bytes written to the destination buffer.
     /// </summary>
+    /// <param name="values">Input single-precision float values.</param>
+    /// <param name="destination">Output buffer receiving compressed bytes.</param>
     public static int Compress(ReadOnlySpan<float> values, Span<byte> destination)
     {
         if (values.IsEmpty) return 0;
@@ -88,6 +93,8 @@ public static class GorillaCompressor
     /// Decompresses a buffer of bytes into a span of 32-bit floating point values using the Gorilla XOR algorithm.
     /// Returns the number of float values successfully decompressed.
     /// </summary>
+    /// <param name="source">Compressed byte buffer.</param>
+    /// <param name="destination">Output span sized to the expected number of float values.</param>
     public static int Decompress(ReadOnlySpan<byte> source, Span<float> destination)
     {
         if (destination.IsEmpty) return 0;
@@ -164,6 +171,8 @@ public static class GorillaCompressor
     /// Compresses a span of 64-bit floating point values into a byte buffer using the Gorilla XOR algorithm.
     /// Returns the number of bytes written to the destination buffer.
     /// </summary>
+    /// <param name="values">Input double-precision float values.</param>
+    /// <param name="destination">Output buffer receiving compressed bytes.</param>
     public static int Compress(ReadOnlySpan<double> values, Span<byte> destination)
     {
         if (values.IsEmpty) return 0;
@@ -236,6 +245,8 @@ public static class GorillaCompressor
     /// Decompresses a buffer of bytes into a span of 64-bit floating point values using the Gorilla XOR algorithm.
     /// Returns the number of double values successfully decompressed.
     /// </summary>
+    /// <param name="source">Compressed byte buffer.</param>
+    /// <param name="destination">Output span sized to the expected number of double values.</param>
     public static int Decompress(ReadOnlySpan<byte> source, Span<double> destination)
     {
         if (destination.IsEmpty) return 0;

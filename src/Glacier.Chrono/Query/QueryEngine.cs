@@ -1,7 +1,6 @@
 using System;
 using System.Buffers.Binary;
 using System.IO;
-using System.IO.MemoryMappedFiles;
 using System.Numerics;
 using Glacier.Chrono.Compression;
 using Glacier.Chrono.Storage;
@@ -9,18 +8,39 @@ using Microsoft.Win32.SafeHandles;
 
 namespace Glacier.Chrono.Query;
 
+/// <summary>
+/// Pre-allocated scratch buffers reused across <see cref="QueryEngine"/> queries to avoid heap allocations.
+/// </summary>
 public class QueryBuffers
 {
+    /// <summary>Reusable array for decompressed 64-bit timestamps.</summary>
     public readonly long[] Timestamps;
+
+    /// <summary>Reusable array for decompressed CPU usage values.</summary>
     public readonly float[] CpuUsages;
+
+    /// <summary>Reusable array for decompressed memory usage values.</summary>
     public readonly float[] MemUsages;
+
+    /// <summary>Reusable array for decompressed entity identifiers.</summary>
     public readonly int[] EntityIds;
 
+    /// <summary>Pre-allocated scratch buffer for compressed timestamp bytes.</summary>
     public readonly byte[] CompressedTimestampBuffer;
+
+    /// <summary>Pre-allocated scratch buffer for compressed CPU usage bytes.</summary>
     public readonly byte[] CompressedCpuBuffer;
+
+    /// <summary>Pre-allocated scratch buffer for compressed memory usage bytes.</summary>
     public readonly byte[] CompressedMemBuffer;
+
+    /// <summary>Pre-allocated scratch buffer for compressed entity identifier bytes.</summary>
     public readonly byte[] CompressedEntityIdBuffer;
 
+    /// <summary>
+    /// Initializes a new <see cref="QueryBuffers"/> instance sized for chunks up to <paramref name="maxBatchSize"/> rows.
+    /// </summary>
+    /// <param name="maxBatchSize">Maximum row count supported per chunk scan.</param>
     public QueryBuffers(int maxBatchSize)
     {
         if (maxBatchSize <= 0)
@@ -41,8 +61,12 @@ public class QueryBuffers
     }
 }
 
+/// <summary>
+/// Zero-copy memory-mapped SIMD query engine for <c>.glacier</c> telemetry chunk files.
+/// </summary>
 public static class QueryEngine
 {
+    /// <summary>Fixed header byte size for <see cref="TelemetryRow"/> chunk files.</summary>
     public const int HeaderSize = Compactor.HeaderSize;
 
     private const int CpuDescriptorPos = 40;
@@ -53,6 +77,8 @@ public static class QueryEngine
     /// Reads the O(1) header metadata and [MinTimestamp, MaxTimestamp] zone-map bounds from a .glacier chunk file
     /// using stack-allocated memory without touching any compressed column pages.
     /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <returns>Tuple of row count, minimum timestamp, and maximum timestamp.</returns>
     public static (int RowCount, long MinTimestamp, long MaxTimestamp) ReadChunkZoneMap(string chunkFilePath)
     {
         using SafeFileHandle handle = File.OpenHandle(chunkFilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -61,11 +87,27 @@ public static class QueryEngine
         return (rowCount, minTimestamp, maxTimestamp);
     }
 
+    /// <summary>
+    /// Computes the average CPU usage for a specific entity in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="targetEntityId">Entity identifier to filter by.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average CPU usage, or <c>0.0</c> if no matching rows exist.</returns>
     public static double GetAverageCpuUsageForEntity(string chunkFilePath, int targetEntityId, QueryBuffers buffers)
     {
         return GetAverageCpuUsageForEntity(chunkFilePath, targetEntityId, long.MinValue, long.MaxValue, buffers);
     }
 
+    /// <summary>
+    /// Computes the average CPU usage for a specific entity within an inclusive timestamp range in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="targetEntityId">Entity identifier to filter by.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average CPU usage, or <c>0.0</c> if no matching rows exist.</returns>
     public static double GetAverageCpuUsageForEntity(
         string chunkFilePath,
         int targetEntityId,
@@ -78,7 +120,6 @@ public static class QueryEngine
             chunkFilePath,
             CpuDescriptorPos,
             buffers.CpuUsages,
-            buffers.CompressedCpuBuffer,
             hasCategoryFilter: true,
             targetEntityId,
             buffers,
@@ -87,6 +128,15 @@ public static class QueryEngine
         return count == 0 ? 0.0 : sum / count;
     }
 
+    /// <summary>
+    /// Computes the average CPU usage for a specific entity within an inclusive timestamp range across all chunks in a directory.
+    /// </summary>
+    /// <param name="chunksDirectory">Directory containing <c>*.glacier</c> chunk files.</param>
+    /// <param name="targetEntityId">Entity identifier to filter by.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average CPU usage across matching rows, or <c>0.0</c> if none match.</returns>
     public static double GetAverageCpuUsageForEntityInDirectory(
         string chunksDirectory,
         int targetEntityId,
@@ -104,7 +154,6 @@ public static class QueryEngine
                 chunkFile,
                 CpuDescriptorPos,
                 buffers.CpuUsages,
-                buffers.CompressedCpuBuffer,
                 hasCategoryFilter: true,
                 targetEntityId,
                 buffers,
@@ -117,11 +166,25 @@ public static class QueryEngine
         return totalCount == 0 ? 0.0 : totalSum / totalCount;
     }
 
+    /// <summary>
+    /// Computes the unfiltered average CPU usage across all rows in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average CPU usage, or <c>0.0</c> if the chunk is empty.</returns>
     public static double GetAverageCpuUsage(string chunkFilePath, QueryBuffers buffers)
     {
         return GetAverageCpuUsage(chunkFilePath, long.MinValue, long.MaxValue, buffers);
     }
 
+    /// <summary>
+    /// Computes the unfiltered average CPU usage within an inclusive timestamp range in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average CPU usage, or <c>0.0</c> if no matching rows exist.</returns>
     public static double GetAverageCpuUsage(
         string chunkFilePath,
         long startTimestamp,
@@ -133,7 +196,6 @@ public static class QueryEngine
             chunkFilePath,
             CpuDescriptorPos,
             buffers.CpuUsages,
-            buffers.CompressedCpuBuffer,
             hasCategoryFilter: false,
             targetCategory: 0,
             buffers,
@@ -142,6 +204,14 @@ public static class QueryEngine
         return count == 0 ? 0.0 : sum / count;
     }
 
+    /// <summary>
+    /// Computes the unfiltered average CPU usage within an inclusive timestamp range across all chunks in a directory.
+    /// </summary>
+    /// <param name="chunksDirectory">Directory containing <c>*.glacier</c> chunk files.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average CPU usage across matching rows, or <c>0.0</c> if none match.</returns>
     public static double GetAverageCpuUsageInDirectory(
         string chunksDirectory,
         long startTimestamp,
@@ -158,7 +228,6 @@ public static class QueryEngine
                 chunkFile,
                 CpuDescriptorPos,
                 buffers.CpuUsages,
-                buffers.CompressedCpuBuffer,
                 hasCategoryFilter: false,
                 targetCategory: 0,
                 buffers,
@@ -171,11 +240,27 @@ public static class QueryEngine
         return totalCount == 0 ? 0.0 : totalSum / totalCount;
     }
 
+    /// <summary>
+    /// Computes the average memory usage for a specific entity in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="targetEntityId">Entity identifier to filter by.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average memory usage, or <c>0.0</c> if no matching rows exist.</returns>
     public static double GetAverageMemUsageForEntity(string chunkFilePath, int targetEntityId, QueryBuffers buffers)
     {
         return GetAverageMemUsageForEntity(chunkFilePath, targetEntityId, long.MinValue, long.MaxValue, buffers);
     }
 
+    /// <summary>
+    /// Computes the average memory usage for a specific entity within an inclusive timestamp range in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="targetEntityId">Entity identifier to filter by.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average memory usage, or <c>0.0</c> if no matching rows exist.</returns>
     public static double GetAverageMemUsageForEntity(
         string chunkFilePath,
         int targetEntityId,
@@ -188,7 +273,6 @@ public static class QueryEngine
             chunkFilePath,
             MemDescriptorPos,
             buffers.MemUsages,
-            buffers.CompressedMemBuffer,
             hasCategoryFilter: true,
             targetEntityId,
             buffers,
@@ -197,6 +281,15 @@ public static class QueryEngine
         return count == 0 ? 0.0 : sum / count;
     }
 
+    /// <summary>
+    /// Computes the average memory usage for a specific entity within an inclusive timestamp range across all chunks in a directory.
+    /// </summary>
+    /// <param name="chunksDirectory">Directory containing <c>*.glacier</c> chunk files.</param>
+    /// <param name="targetEntityId">Entity identifier to filter by.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average memory usage across matching rows, or <c>0.0</c> if none match.</returns>
     public static double GetAverageMemUsageForEntityInDirectory(
         string chunksDirectory,
         int targetEntityId,
@@ -214,7 +307,6 @@ public static class QueryEngine
                 chunkFile,
                 MemDescriptorPos,
                 buffers.MemUsages,
-                buffers.CompressedMemBuffer,
                 hasCategoryFilter: true,
                 targetEntityId,
                 buffers,
@@ -227,11 +319,25 @@ public static class QueryEngine
         return totalCount == 0 ? 0.0 : totalSum / totalCount;
     }
 
+    /// <summary>
+    /// Computes the unfiltered average memory usage across all rows in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average memory usage, or <c>0.0</c> if the chunk is empty.</returns>
     public static double GetAverageMemUsage(string chunkFilePath, QueryBuffers buffers)
     {
         return GetAverageMemUsage(chunkFilePath, long.MinValue, long.MaxValue, buffers);
     }
 
+    /// <summary>
+    /// Computes the unfiltered average memory usage within an inclusive timestamp range in a single chunk file.
+    /// </summary>
+    /// <param name="chunkFilePath">Path to the <c>.glacier</c> chunk file.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average memory usage, or <c>0.0</c> if no matching rows exist.</returns>
     public static double GetAverageMemUsage(
         string chunkFilePath,
         long startTimestamp,
@@ -243,7 +349,6 @@ public static class QueryEngine
             chunkFilePath,
             MemDescriptorPos,
             buffers.MemUsages,
-            buffers.CompressedMemBuffer,
             hasCategoryFilter: false,
             targetCategory: 0,
             buffers,
@@ -252,6 +357,14 @@ public static class QueryEngine
         return count == 0 ? 0.0 : sum / count;
     }
 
+    /// <summary>
+    /// Computes the unfiltered average memory usage within an inclusive timestamp range across all chunks in a directory.
+    /// </summary>
+    /// <param name="chunksDirectory">Directory containing <c>*.glacier</c> chunk files.</param>
+    /// <param name="startTimestamp">Inclusive lower timestamp bound.</param>
+    /// <param name="endTimestamp">Inclusive upper timestamp bound.</param>
+    /// <param name="buffers">Pre-allocated query scratch buffers.</param>
+    /// <returns>The average memory usage across matching rows, or <c>0.0</c> if none match.</returns>
     public static double GetAverageMemUsageInDirectory(
         string chunksDirectory,
         long startTimestamp,
@@ -268,7 +381,6 @@ public static class QueryEngine
                 chunkFile,
                 MemDescriptorPos,
                 buffers.MemUsages,
-                buffers.CompressedMemBuffer,
                 hasCategoryFilter: false,
                 targetCategory: 0,
                 buffers,
@@ -288,7 +400,17 @@ public static class QueryEngine
         out long minTimestamp,
         out long maxTimestamp)
     {
-        int bytesRead = RandomAccess.Read(handle, header, 0);
+        int bytesRead = 0;
+        while (bytesRead < header.Length)
+        {
+            int read = RandomAccess.Read(handle, header.Slice(bytesRead), bytesRead);
+            if (read == 0)
+            {
+                break;
+            }
+            bytesRead += read;
+        }
+
         if (bytesRead < 12)
         {
             throw new InvalidDataException("Invalid file format: Truncated header.");
@@ -315,7 +437,6 @@ public static class QueryEngine
         string chunkFilePath,
         int metricDescriptorPos,
         float[] metricArray,
-        byte[] compressedMetricBuffer,
         bool hasCategoryFilter,
         int targetCategory,
         QueryBuffers buffers,
@@ -352,13 +473,8 @@ public static class QueryEngine
         long entityOffset = BinaryPrimitives.ReadInt64LittleEndian(header.Slice(EntityDescriptorPos, 8));
         int entityLen = BinaryPrimitives.ReadInt32LittleEndian(header.Slice(EntityDescriptorPos + 8, 4));
 
-        using var mmf = MemoryMappedFile.CreateFromFile(
-            handle,
-            mapName: null,
-            capacity: 0,
-            MemoryMappedFileAccess.Read,
-            HandleInheritability.None,
-            leaveOpen: true);
+        long fileLength = RandomAccess.GetLength(handle);
+        using var region = new MappedFileRegion(handle, fileLength, HeaderSize);
 
         int startIndex = 0;
         int endIndex = rowCount;
@@ -367,18 +483,9 @@ public static class QueryEngine
         bool whollyContained = minTimestamp >= startTimestamp && maxTimestamp <= endTimestamp;
         if (!whollyContained)
         {
-            if ((uint)tsLen > (uint)buffers.CompressedTimestampBuffer.Length)
-            {
-                throw new InvalidDataException("Invalid compressed timestamp length in header.");
-            }
-
-            using (var tsAccessor = mmf.CreateViewAccessor(tsOffset, tsLen, MemoryMappedFileAccess.Read))
-            {
-                tsAccessor.ReadArray(0, buffers.CompressedTimestampBuffer, 0, tsLen);
-            }
-
+            ReadOnlySpan<byte> tsSlice = region.GetSlice(tsOffset, tsLen);
             Span<long> timestamps = buffers.Timestamps.AsSpan(0, rowCount);
-            TimestampCompressor.Decompress(buffers.CompressedTimestampBuffer.AsSpan(0, tsLen), timestamps);
+            TimestampCompressor.Decompress(tsSlice, timestamps);
 
             startIndex = LowerBound(timestamps, startTimestamp);
             endIndex = UpperBound(timestamps, endTimestamp);
@@ -388,26 +495,18 @@ public static class QueryEngine
             }
         }
 
-        if ((uint)metricLen > (uint)compressedMetricBuffer.Length)
-        {
-            throw new InvalidDataException("Invalid compressed metric length in header.");
-        }
-
-        using (var metricAccessor = mmf.CreateViewAccessor(metricOffset, metricLen, MemoryMappedFileAccess.Read))
-        {
-            metricAccessor.ReadArray(0, compressedMetricBuffer, 0, metricLen);
-        }
-
+        ReadOnlySpan<byte> compressedMetricSlice = region.GetSlice(metricOffset, metricLen);
         Span<float> metricSpan = metricArray.AsSpan(0, rowCount);
         if (metricLen >= AlpCompressor.HeaderSize &&
-            BinaryPrimitives.ReadUInt32LittleEndian(compressedMetricBuffer.AsSpan(0, 4)) == AlpCompressor.Magic)
+            BinaryPrimitives.ReadUInt32LittleEndian(compressedMetricSlice.Slice(0, 4)) == AlpCompressor.Magic)
         {
-            AlpCompressor.DecompressFloat(compressedMetricBuffer.AsSpan(0, metricLen), metricSpan);
+            AlpCompressor.DecompressFloat(compressedMetricSlice, metricSpan);
         }
         else
         {
-            GorillaCompressor.Decompress(compressedMetricBuffer.AsSpan(0, metricLen), metricSpan);
+            GorillaCompressor.Decompress(compressedMetricSlice, metricSpan);
         }
+
         ReadOnlySpan<float> metricSlice = metricSpan.Slice(startIndex, endIndex - startIndex);
 
         if (!hasCategoryFilter)
@@ -415,18 +514,9 @@ public static class QueryEngine
             return AggregateUnfilteredSimd(metricSlice);
         }
 
-        if ((uint)entityLen > (uint)buffers.CompressedEntityIdBuffer.Length)
-        {
-            throw new InvalidDataException("Invalid compressed category length in header.");
-        }
-
-        using (var entityAccessor = mmf.CreateViewAccessor(entityOffset, entityLen, MemoryMappedFileAccess.Read))
-        {
-            entityAccessor.ReadArray(0, buffers.CompressedEntityIdBuffer, 0, entityLen);
-        }
-
+        ReadOnlySpan<byte> entityCompressedSlice = region.GetSlice(entityOffset, entityLen);
         Span<int> entitySpan = buffers.EntityIds.AsSpan(0, rowCount);
-        IntegerRleCompressor.Decompress(buffers.CompressedEntityIdBuffer.AsSpan(0, entityLen), entitySpan);
+        IntegerRleCompressor.Decompress(entityCompressedSlice, entitySpan);
         ReadOnlySpan<int> entitySlice = entitySpan.Slice(startIndex, endIndex - startIndex);
 
         return AggregateFilteredSimd(metricSlice, entitySlice, targetCategory);

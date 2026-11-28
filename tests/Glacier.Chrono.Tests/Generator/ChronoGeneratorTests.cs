@@ -1,6 +1,10 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
+using Glacier.Chrono.Compression;
+using Glacier.Chrono.Query;
 using Glacier.Chrono.Storage;
 using Xunit;
 
@@ -109,6 +113,39 @@ public struct DoublePrecisionMetric
 
     [Category]
     public int NodeId;
+}
+
+public static class OuterContainerA
+{
+    [ChronoTable]
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    public struct NestedSensorRow
+    {
+        [Timestamp] public long Ts;
+        [Metric] public float Reading;
+        [Category] public int Zone;
+    }
+}
+
+public static class OuterContainerB
+{
+    [ChronoTable]
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    public struct NestedSensorRow
+    {
+        [Timestamp] public long Ts;
+        [Metric] public double Reading;
+        [Category] public int Zone;
+    }
+}
+
+[ChronoTable]
+[StructLayout(LayoutKind.Sequential, Pack = 1)]
+internal struct InternalTelemetryRow
+{
+    [Timestamp] public long Ts;
+    [Metric] public float Load;
+    [Category] public int HostId;
 }
 
 public class ChronoGeneratorTests : IDisposable
@@ -385,5 +422,236 @@ public class ChronoGeneratorTests : IDisposable
         Assert.Equal(Microsoft.CodeAnalysis.DiagnosticSeverity.Error, chrono001.Severity);
         Assert.Contains("BadVal", chrono001.GetMessage(), StringComparison.Ordinal);
         Assert.Contains("decimal", chrono001.GetMessage(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChronoGenerator_AllValidationDiagnostics_EmitChrono002ThroughChrono006()
+    {
+        string source = """
+            using Glacier.Chrono.Storage;
+
+            namespace DiagNs;
+
+            [ChronoTable]
+            public struct MissingTimestampTable
+            {
+                [Metric] public float Cpu;
+            }
+
+            [ChronoTable]
+            public struct DuplicateTimestampTable
+            {
+                [Timestamp] public long Ts1;
+                [Timestamp] public long Ts2;
+                [Metric] public float Cpu;
+            }
+
+            [ChronoTable]
+            public struct WrongTimestampTypeTable
+            {
+                [Timestamp] public double Ts;
+                [Metric] public float Cpu;
+            }
+
+            [ChronoTable]
+            public struct WrongCategoryTypeTable
+            {
+                [Timestamp] public long Ts;
+                [Metric] public float Cpu;
+                [Category] public string DeviceName;
+            }
+
+            [ChronoTable]
+            public struct GenericTable<T>
+            {
+                [Timestamp] public long Ts;
+                [Metric] public float Cpu;
+            }
+
+            public class Enclosing
+            {
+                [ChronoTable]
+                private struct PrivateNestedTable
+                {
+                    [Timestamp] public long Ts;
+                    [Metric] public float Cpu;
+                }
+            }
+            """;
+
+        var syntaxTree = Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(source);
+        var refs = AppDomain.CurrentDomain.GetAssemblies()
+            .Where(a => !a.IsDynamic && !string.IsNullOrEmpty(a.Location))
+            .Select(a => Microsoft.CodeAnalysis.MetadataReference.CreateFromFile(a.Location))
+            .ToArray();
+
+        var compilation = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "ChronoDiagTestAsm",
+            new[] { syntaxTree },
+            refs,
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+                Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary,
+                allowUnsafe: false));
+
+        var generator = new Glacier.Chrono.Generator.ChronoGenerator();
+        Microsoft.CodeAnalysis.GeneratorDriver driver = Microsoft.CodeAnalysis.CSharp.CSharpGeneratorDriver.Create(generator);
+        driver = driver.RunGeneratorsAndUpdateCompilation(compilation, out var outputCompilation, out var genDiagnostics);
+
+        Assert.Single(genDiagnostics, d => d.Id == "CHRONO002" && d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        Assert.Single(genDiagnostics, d => d.Id == "CHRONO003" && d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        Assert.Single(genDiagnostics, d => d.Id == "CHRONO004" && d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        Assert.Single(genDiagnostics, d => d.Id == "CHRONO005" && d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+        Assert.Equal(2, genDiagnostics.Count(d => d.Id == "CHRONO006" && d.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error));
+
+        // Verify valid compilation in AllowUnsafeBlocks=false assembly produces zero errors/warnings
+        string validSource = """
+            using Glacier.Chrono.Storage;
+
+            namespace SafeNs
+            {
+                [ChronoTable]
+                public struct SafeSensorRow
+                {
+                    [Timestamp] public long Ts;
+                    [Metric] public float Temp;
+                    [Category] public int Zone;
+                }
+            }
+            """;
+        var safeComp = Microsoft.CodeAnalysis.CSharp.CSharpCompilation.Create(
+            "SafeConsumerAsm",
+            new[] { Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree.ParseText(validSource) },
+            refs,
+            new Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions(
+                Microsoft.CodeAnalysis.OutputKind.DynamicallyLinkedLibrary,
+                allowUnsafe: false));
+
+        Microsoft.CodeAnalysis.GeneratorDriver safeDriver = Microsoft.CodeAnalysis.CSharp.CSharpGeneratorDriver.Create(new Glacier.Chrono.Generator.ChronoGenerator());
+        safeDriver.RunGeneratorsAndUpdateCompilation(safeComp, out var safeOutComp, out var safeGenDiags);
+        Assert.Empty(safeGenDiags);
+
+        using var peStream = new MemoryStream();
+        var emitResult = safeOutComp.Emit(peStream);
+        Assert.True(emitResult.Success, string.Join(Environment.NewLine, emitResult.Diagnostics.Select(d => d.ToString())));
+    }
+
+    [Fact]
+    public void GeneratedTables_SameNameAcrossNamespacesNestedAndInternal_ExecuteEndToEnd()
+    {
+        // Multi-namespace same struct name
+        string alphaDir = Path.Combine(_testDir, "alpha");
+        var alphaRing = new HotRingBuffer<global::ChronoGenMultiNs.Alpha.SharedNameRow>(32);
+        for (int i = 0; i < 16; i++) alphaRing.Write(new global::ChronoGenMultiNs.Alpha.SharedNameRow { Ts = 100L + i, Value = 10f + i });
+        long alphaSeq = 0;
+        Assert.True(global::ChronoGenMultiNs.Alpha.SharedNameRowCompactor.CompactBatch(alphaRing, ref alphaSeq, 16, alphaDir, new global::ChronoGenMultiNs.Alpha.SharedNameRowCompactorBuffers(16)));
+        Assert.Equal(17.5, global::ChronoGenMultiNs.Alpha.SharedNameRowQueryEngine.GetAverageValue(Path.Combine(alphaDir, "chunk_0.glacier"), new global::ChronoGenMultiNs.Alpha.SharedNameRowQueryBuffers(16)), 5);
+
+        string betaDir = Path.Combine(_testDir, "beta");
+        var betaRing = new HotRingBuffer<global::ChronoGenMultiNs.Beta.SharedNameRow>(32);
+        for (int i = 0; i < 16; i++) betaRing.Write(new global::ChronoGenMultiNs.Beta.SharedNameRow { Ts = 200L + i, Value = 100.0 + i * 2.0 });
+        long betaSeq = 0;
+        Assert.True(global::ChronoGenMultiNs.Beta.SharedNameRowCompactor.CompactBatch(betaRing, ref betaSeq, 16, betaDir, new global::ChronoGenMultiNs.Beta.SharedNameRowCompactorBuffers(16)));
+        Assert.Equal(115.0, global::ChronoGenMultiNs.Beta.SharedNameRowQueryEngine.GetAverageValue(Path.Combine(betaDir, "chunk_0.glacier"), new global::ChronoGenMultiNs.Beta.SharedNameRowQueryBuffers(16)), 10);
+
+        // Nested structs in OuterContainerA & OuterContainerB
+        string nestedADir = Path.Combine(_testDir, "nestedA");
+        var nestedARing = new HotRingBuffer<OuterContainerA.NestedSensorRow>(32);
+        for (int i = 0; i < 16; i++) nestedARing.Write(new OuterContainerA.NestedSensorRow { Ts = 10L + i, Reading = 5.0f + i, Zone = i % 2 });
+        long nASeq = 0;
+        Assert.True(OuterContainerA_NestedSensorRowCompactor.CompactBatch(nestedARing, ref nASeq, 16, nestedADir, new OuterContainerA_NestedSensorRowCompactorBuffers(16)));
+        Assert.Equal(12.0, OuterContainerA_NestedSensorRowQueryEngine.GetAverageReadingForZone(Path.Combine(nestedADir, "chunk_0.glacier"), 0, new OuterContainerA_NestedSensorRowQueryBuffers(16)), 5);
+
+        string nestedBDir = Path.Combine(_testDir, "nestedB");
+        var nestedBRing = new HotRingBuffer<OuterContainerB.NestedSensorRow>(32);
+        for (int i = 0; i < 16; i++) nestedBRing.Write(new OuterContainerB.NestedSensorRow { Ts = 10L + i, Reading = 50.0 + i, Zone = i % 2 });
+        long nBSeq = 0;
+        Assert.True(OuterContainerB_NestedSensorRowCompactor.CompactBatch(nestedBRing, ref nBSeq, 16, nestedBDir, new OuterContainerB_NestedSensorRowCompactorBuffers(16)));
+        Assert.Equal(58.0, OuterContainerB_NestedSensorRowQueryEngine.GetAverageReadingForZone(Path.Combine(nestedBDir, "chunk_0.glacier"), 1, new OuterContainerB_NestedSensorRowQueryBuffers(16)), 10);
+
+        // Internal struct
+        string intDir = Path.Combine(_testDir, "internal");
+        var intRing = new HotRingBuffer<InternalTelemetryRow>(32);
+        for (int i = 0; i < 8; i++) intRing.Write(new InternalTelemetryRow { Ts = 1000L + i, Load = 42.0f, HostId = 7 });
+        long intSeq = 0;
+        Assert.True(InternalTelemetryRowCompactor.CompactBatch(intRing, ref intSeq, 8, intDir, new InternalTelemetryRowCompactorBuffers(8)));
+        Assert.Equal(42.0, InternalTelemetryRowQueryEngine.GetAverageLoadForHostId(Path.Combine(intDir, "chunk_0.glacier"), 7, new InternalTelemetryRowQueryBuffers(8)), 5);
+    }
+
+    [Fact]
+    public void GeneratedCompactorAndQueryEngine_V3ZoneMap_AlpSupport_V2Compat_AndCorruptOffsets()
+    {
+        Assert.Equal(3u, DoublePrecisionMetricCompactor.FormatVersion);
+        Assert.Equal(128, DoublePrecisionMetricCompactor.HeaderSize);
+
+        string dir = Path.Combine(_testDir, "gen_v3_alp");
+        const int count = 32;
+        var ring = new HotRingBuffer<DoublePrecisionMetric>(64);
+        double expectedLatSum = 0.0;
+        double expectedTempSum = 0.0;
+        int expectedNode0Count = 0;
+
+        for (int i = 0; i < count; i++)
+        {
+            double lat = 1.25 + i * 0.5;
+            float temp = 20.5f + i * 0.25f;
+            int node = i % 2;
+            ring.Write(new DoublePrecisionMetric { Ts = 5000L + i, LatencyMs = lat, Temperature = temp, NodeId = node });
+            if (node == 0)
+            {
+                expectedLatSum += lat;
+                expectedTempSum += temp;
+                expectedNode0Count++;
+            }
+        }
+
+        var compBuf = new DoublePrecisionMetricCompactorBuffers(count);
+        long seq = 0;
+        Assert.True(DoublePrecisionMetricCompactor.CompactBatch(ring, ref seq, count, dir, compBuf, useAlp: true));
+        Assert.Empty(Directory.GetFiles(dir, "*.tmp"));
+
+        string chunkFile = Path.Combine(dir, "chunk_0.glacier");
+        Assert.True(DoublePrecisionMetricCompactor.TryReadMetricZoneMap(
+            chunkFile,
+            out double minLat, out double maxLat,
+            out double minTemp, out double maxTemp,
+            out int minNode, out int maxNode));
+        Assert.Equal(1.25, minLat, 12);
+        Assert.Equal(1.25 + (count - 1) * 0.5, maxLat, 12);
+        Assert.Equal(20.5, minTemp, 5);
+        Assert.Equal(20.5 + (count - 1) * 0.25, maxTemp, 5);
+        Assert.Equal(0, minNode);
+        Assert.Equal(1, maxNode);
+
+        // Verify ALP magic was actually written for float & double metrics
+        byte[] raw = File.ReadAllBytes(chunkFile);
+        long latOffset = BinaryPrimitives.ReadInt64LittleEndian(raw.AsSpan(40, 8));
+        long tempOffset = BinaryPrimitives.ReadInt64LittleEndian(raw.AsSpan(52, 8));
+        Assert.Equal(AlpCompressor.Magic, BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan((int)latOffset, 4)));
+        Assert.Equal(AlpCompressor.Magic, BinaryPrimitives.ReadUInt32LittleEndian(raw.AsSpan((int)tempOffset, 4)));
+
+        // Stray .tmp file ignored by directory query
+        File.WriteAllBytes(Path.Combine(dir, "chunk_0.glacier.stray.tmp"), new byte[] { 9, 9, 9 });
+
+        var qBuf = new DoublePrecisionMetricQueryBuffers(count);
+        Assert.Equal(expectedLatSum / expectedNode0Count,
+            DoublePrecisionMetricQueryEngine.GetAverageLatencyMsForNodeIdInDirectory(dir, 0, 5000L, 6000L, qBuf), 12);
+        Assert.Equal(expectedTempSum / expectedNode0Count,
+            DoublePrecisionMetricQueryEngine.GetAverageTemperatureForNodeId(chunkFile, 0, qBuf), 5);
+
+        // Legacy v2 compatibility: rewrite version field to 2 (v2 readers ignore trailing bytes)
+        string v2Chunk = Path.Combine(_testDir, "legacy_v2.glacier");
+        byte[] v2Bytes = (byte[])raw.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(v2Bytes.AsSpan(4, 4), 2u);
+        File.WriteAllBytes(v2Chunk, v2Bytes);
+        Assert.False(DoublePrecisionMetricCompactor.TryReadMetricZoneMap(v2Chunk, out _, out _, out _, out _, out _, out _));
+        Assert.Equal(expectedLatSum / expectedNode0Count,
+            DoublePrecisionMetricQueryEngine.GetAverageLatencyMsForNodeId(v2Chunk, 0, qBuf), 12);
+
+        // Corrupt column offset/length -> InvalidDataException in generated QueryEngine
+        string badOffsetChunk = Path.Combine(_testDir, "gen_bad_offset.glacier");
+        byte[] badBytes = (byte[])raw.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(badBytes.AsSpan(48, 4), raw.Length + 50);
+        File.WriteAllBytes(badOffsetChunk, badBytes);
+        Assert.Throws<InvalidDataException>(() => DoublePrecisionMetricQueryEngine.GetAverageLatencyMs(badOffsetChunk, qBuf));
     }
 }

@@ -3,6 +3,9 @@ using System.Buffers.Binary;
 
 namespace Glacier.Chrono.Compression;
 
+/// <summary>
+/// Stack-allocated big-endian bit-stream writer operating over a caller-provided <see cref="Span{T}"/>.
+/// </summary>
 public ref struct BitWriter
 {
     private readonly Span<byte> _destination;
@@ -10,9 +13,16 @@ public ref struct BitWriter
     private ulong _accumulator;
     private int _bitCount; // Number of bits in the accumulator (0 to 7)
 
+    /// <summary>Gets the total number of bytes written (including any partially filled final byte).</summary>
     public int BytesWritten => _byteIndex + (_bitCount > 0 ? 1 : 0);
+
+    /// <summary>Gets the total number of bits written so far.</summary>
     public int BitsWritten => _byteIndex * 8 + _bitCount;
 
+    /// <summary>
+    /// Initializes a new <see cref="BitWriter"/> targeting <paramref name="destination"/>.
+    /// </summary>
+    /// <param name="destination">Output byte span.</param>
     public BitWriter(Span<byte> destination)
     {
         _destination = destination;
@@ -21,11 +31,16 @@ public ref struct BitWriter
         _bitCount = 0;
     }
 
+    /// <summary>Writes a single bit (the least-significant bit of <paramref name="bit"/>).</summary>
+    /// <param name="bit">Bit value (0 or 1).</param>
     public void WriteBit(int bit)
     {
         WriteBits((ulong)(bit & 1), 1);
     }
 
+    /// <summary>Writes the lowest <paramref name="count"/> bits of <paramref name="value"/>.</summary>
+    /// <param name="value">Source integer containing the bits to write.</param>
+    /// <param name="count">Number of bits to write (0 to 64).</param>
     public void WriteBits(ulong value, int count)
     {
         if ((uint)count > 64)
@@ -73,6 +88,7 @@ public ref struct BitWriter
         }
     }
 
+    /// <summary>Flushes any remaining buffered bits into the final output byte.</summary>
     public void Flush()
     {
         if (_bitCount > 0)
@@ -88,6 +104,9 @@ public ref struct BitWriter
     }
 }
 
+/// <summary>
+/// Stack-allocated big-endian bit-stream reader operating over a <see cref="ReadOnlySpan{T}"/>.
+/// </summary>
 public ref struct BitReader
 {
     private readonly ReadOnlySpan<byte> _source;
@@ -95,8 +114,13 @@ public ref struct BitReader
     private ulong _accumulator;
     private int _bitsLeft; // Number of bits remaining in the accumulator
 
+    /// <summary>Gets the total number of bits read from the stream so far.</summary>
     public int BitsRead => _byteIndex * 8 - _bitsLeft;
 
+    /// <summary>
+    /// Initializes a new <see cref="BitReader"/> reading from <paramref name="source"/>.
+    /// </summary>
+    /// <param name="source">Input compressed byte span.</param>
     public BitReader(ReadOnlySpan<byte> source)
     {
         _source = source;
@@ -121,11 +145,16 @@ public ref struct BitReader
         _bitsLeft = bytesToLoad * 8;
     }
 
+    /// <summary>Reads a single bit from the stream.</summary>
+    /// <returns>The next bit (<c>0</c> or <c>1</c>).</returns>
     public int ReadBit()
     {
         return (int)ReadBits(1);
     }
 
+    /// <summary>Reads <paramref name="count"/> bits (0 to 64) from the stream.</summary>
+    /// <param name="count">Number of bits to read.</param>
+    /// <returns>Unsigned integer holding the read bits in the least-significant positions.</returns>
     public ulong ReadBits(int count)
     {
         if ((uint)count > 64)
