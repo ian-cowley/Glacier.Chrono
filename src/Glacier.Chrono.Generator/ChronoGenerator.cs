@@ -585,7 +585,7 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         sb.AppendLine("            }");
         sb.AppendLine("            catch");
         sb.AppendLine("            {");
-        sb.AppendLine("                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }");
+        sb.AppendLine("                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }");
         sb.AppendLine("                throw;");
         sb.AppendLine("            }");
         sb.AppendLine();
