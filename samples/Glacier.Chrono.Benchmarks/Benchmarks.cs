@@ -26,6 +26,13 @@ public class ChronoBenchmarks
     private int _entityCompressedSize;
     private int[] _entityDecompressedBuffer = null!;
 
+    private float[] _alpFloats = null!;
+    private byte[] _alpCompressedBuffer = null!;
+    private int _alpCompressedSize;
+    private float[] _alpDecompressedBuffer = null!;
+    public int AlpCount => _alpFloats.Length;
+    public int AlpCompressedBytes => _alpCompressedSize;
+
     private string _tempChunkFile = null!;
     private QueryBuffers _queryBuffers = null!;
 
@@ -59,6 +66,12 @@ public class ChronoBenchmarks
         _cpuCompressedSize = GorillaCompressor.Compress(_cpuUsages, _cpuCompressedBuffer);
         _tsCompressedSize = TimestampCompressor.Compress(_timestamps, _tsCompressedBuffer);
         _entityCompressedSize = IntegerRleCompressor.Compress(_entityIds, _entityCompressedBuffer);
+
+        int alpCount = Math.Min(N, ushort.MaxValue);
+        _alpFloats = _cpuUsages.AsSpan(0, alpCount).ToArray();
+        _alpDecompressedBuffer = new float[alpCount];
+        _alpCompressedBuffer = new byte[AlpCompressor.GetMaxCompressedLength(alpCount, sizeof(float))];
+        _alpCompressedSize = AlpCompressor.CompressFloat(_alpFloats, _alpCompressedBuffer);
 
         // Pre-create file for Query benchmark
         string tempDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "benchmark_data");
@@ -152,6 +165,18 @@ public class ChronoBenchmarks
     public void IntegerDecompressRle()
     {
         _ = IntegerRleCompressor.Decompress(_entityCompressedBuffer.AsSpan(0, _entityCompressedSize), _entityDecompressedBuffer);
+    }
+
+    [Benchmark]
+    public void AlpCompressFloats()
+    {
+        _ = AlpCompressor.CompressFloat(_alpFloats, _alpCompressedBuffer);
+    }
+
+    [Benchmark]
+    public void AlpDecompressFloats()
+    {
+        _ = AlpCompressor.DecompressFloat(_alpCompressedBuffer.AsSpan(0, _alpCompressedSize), _alpDecompressedBuffer);
     }
 
     [Benchmark]

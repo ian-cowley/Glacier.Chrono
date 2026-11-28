@@ -78,35 +78,63 @@ class Program
         var bench = new ChronoBenchmarks { N = 100_000 };
         bench.Setup();
 
+        // Warmup codecs & query
+        bench.GorillaCompressFloats();
+        bench.GorillaDecompressFloats();
+        bench.TimestampCompressDoD();
+        bench.TimestampDecompressDoD();
+        bench.IntegerCompressRle();
+        bench.IntegerDecompressRle();
+        bench.AlpCompressFloats();
+        bench.AlpDecompressFloats();
+        bench.QueryEngineSIMD();
+
         sw.Restart();
         for (int i = 0; i < 50; i++) bench.GorillaCompressFloats();
         sw.Stop();
-        Console.WriteLine($"  Gorilla Float Compress (100k):          {sw.Elapsed.TotalMilliseconds / 50.0,8:F2} ms avg");
+        Console.WriteLine($"  Gorilla Float Compress (100k):          {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
 
         sw.Restart();
         for (int i = 0; i < 50; i++) bench.GorillaDecompressFloats();
         sw.Stop();
-        Console.WriteLine($"  Gorilla Float Decompress (100k):        {sw.Elapsed.TotalMilliseconds / 50.0,8:F2} ms avg");
+        Console.WriteLine($"  Gorilla Float Decompress (100k):        {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
 
         sw.Restart();
         for (int i = 0; i < 50; i++) bench.TimestampCompressDoD();
         sw.Stop();
-        Console.WriteLine($"  Timestamp Compress DoD (100k):          {sw.Elapsed.TotalMilliseconds / 50.0,8:F2} ms avg");
+        Console.WriteLine($"  Timestamp Compress DoD (100k):          {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
 
         sw.Restart();
         for (int i = 0; i < 50; i++) bench.TimestampDecompressDoD();
         sw.Stop();
-        Console.WriteLine($"  Timestamp Decompress DoD (100k):        {sw.Elapsed.TotalMilliseconds / 50.0,8:F2} ms avg");
+        Console.WriteLine($"  Timestamp Decompress DoD (100k):        {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
 
         sw.Restart();
         for (int i = 0; i < 50; i++) bench.IntegerCompressRle();
         sw.Stop();
-        Console.WriteLine($"  Integer RLE Compress (100k):            {sw.Elapsed.TotalMilliseconds / 50.0,8:F2} ms avg");
+        Console.WriteLine($"  Integer RLE Compress (100k):            {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
 
         sw.Restart();
         for (int i = 0; i < 50; i++) bench.IntegerDecompressRle();
         sw.Stop();
-        Console.WriteLine($"  Integer RLE Decompress (100k):          {sw.Elapsed.TotalMilliseconds / 50.0,8:F2} ms avg");
+        Console.WriteLine($"  Integer RLE Decompress (100k):          {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
+
+        sw.Restart();
+        for (int i = 0; i < 50; i++) bench.AlpCompressFloats();
+        sw.Stop();
+        double alpCompMs = sw.Elapsed.TotalMilliseconds / 50.0;
+        double alpRatio = (double)bench.AlpCompressedBytes / (bench.AlpCount * sizeof(float)) * 100.0;
+        Console.WriteLine($"  ALP Float Compress ({bench.AlpCount:N0}):           {alpCompMs,8:F3} ms avg ({bench.AlpCompressedBytes:N0} B, {alpRatio:F1}% of raw)");
+
+        sw.Restart();
+        for (int i = 0; i < 50; i++) bench.AlpDecompressFloats();
+        sw.Stop();
+        Console.WriteLine($"  ALP Float Decompress ({bench.AlpCount:N0}):         {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
+
+        sw.Restart();
+        for (int i = 0; i < 50; i++) bench.QueryEngineSIMD();
+        sw.Stop();
+        Console.WriteLine($"  QueryEngine SIMD Entity Scan (100k):    {sw.Elapsed.TotalMilliseconds / 50.0,8:F3} ms avg");
 
         bench.Cleanup();
         Console.WriteLine("================================================================================");
