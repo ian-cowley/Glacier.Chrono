@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.3.0 (2026-12-09)
+
+- **Cold-Tier `.glacier` Chunk Archival (`ColdChunkArchiveCodec`):** Added opt-in Native AOT `ColdChunkArchiveCodec` (`GLCA` v1 header + 64-bit BLAKE3 integrity tag + `Glacier.Codec 1.7.0` `AdaptiveRangeCodec` Order-1/Order-0) for immutable cold `.glacier` chunks and atomic archive file round-trips while keeping hot paths (`HotRingBuffer`, `Compactor`, Gorilla, RLE, ALP) untouched.
+
 ## v1.2.1
 
 - Added `AlpCompressor` and `AlpCompressionCodec` (`AlpFloat`, `AlpDouble`, `AlpRdDouble`, and `Constant` modes with `'ALP1'` 48-byte headers and zone-map bounds) plus optional `useAlp` compaction in `Compactor.CompactBatch` and transparent `QueryEngine` decompression.
