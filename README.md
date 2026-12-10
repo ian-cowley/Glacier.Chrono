@@ -2,13 +2,14 @@
 
 # Glacier.Chrono
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![.NET 10](https://img.shields.io/badge/.NET-10.0-purple.svg)](https://dotnet.microsoft.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
+[![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
 [![Native AOT](https://img.shields.io/badge/Native%20AOT-Compatible-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet Version](https://img.shields.io/nuget/v/Glacier.Chrono.svg)](https://www.nuget.org/packages/Glacier.Chrono/)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/Glacier.Chrono.svg)](https://www.nuget.org/packages/Glacier.Chrono/)
+[![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
 
-`Glacier.Chrono` is an embedded, in-process time-series storage and query engine for .NET 10. It gives .NET services a lock-free multi-producer ingestion buffer, columnar time-series compression, zone-map file pruning, and vectorized aggregations inside your application process with no external database server or ORM layer.
+`Glacier.Chrono` is an embedded, in-process time-series storage and query engine for .NET 10+. It gives .NET services a lock-free multi-producer ingestion buffer, columnar time-series compression, zone-map file pruning, and vectorized aggregations inside your application process with no external database server or ORM layer.
 
 Annotate an unmanaged C# `struct` with `[ChronoTable]`, write telemetry records concurrently from multiple threads, compact full or partial batches to immutable `.glacier` chunk files, and query compressed columns directly via memory-mapped spans.
 
