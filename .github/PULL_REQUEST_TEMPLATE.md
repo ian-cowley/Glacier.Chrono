@@ -26,6 +26,6 @@ Please describe the tests that you ran to verify your changes. Provide instructi
 - [ ] I have commented my code, particularly in hard-to-understand areas
 - [ ] I have made corresponding changes to the documentation
 - [ ] My changes generate no new warnings
-- [ ] I have verified that hot paths (ingest, compaction, compression, query scan) **perform zero heap allocations**
+- [ ] I have verified that hot paths (ingest, compaction, compression, query scan) **allocate zero heap bytes**
 - [ ] I have run the benchmarks and attached the results if hot-path code was modified
 - [ ] All unit/demo tests pass locally with my changes

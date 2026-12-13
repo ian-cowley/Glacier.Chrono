@@ -4,112 +4,105 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-0891b2.svg)](LICENSE)
 [![.NET 10+](https://img.shields.io/badge/.NET-10%2B-512bd4.svg)](https://dotnet.microsoft.com/)
-[![Native AOT](https://img.shields.io/badge/Native%20AOT-Compatible-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
+[![Native AOT](https://img.shields.io/badge/Native%20AOT-Ready-brightgreen.svg)](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 [![NuGet Version](https://img.shields.io/nuget/v/Glacier.Chrono.svg)](https://www.nuget.org/packages/Glacier.Chrono/)
 [![NuGet Downloads](https://img.shields.io/nuget/dt/Glacier.Chrono.svg)](https://www.nuget.org/packages/Glacier.Chrono/)
 [![Website](https://img.shields.io/badge/Website-glaciersoftware.dev-06b6d4.svg)](https://glaciersoftware.dev/)
+[![Glacier Ecosystem](https://img.shields.io/badge/Glacier-Ecosystem-0891b2.svg)](https://github.com/ian-cowley/Glacier.Ecosystem)
 
-`Glacier.Chrono` is an embedded, in-process time-series storage and query engine for .NET 10+. It gives .NET services a lock-free multi-producer ingestion buffer, columnar time-series compression, zone-map file pruning, and vectorized aggregations inside your application process with no external database server or ORM layer.
+`Glacier.Chrono` is an embedded time-series storage and query engine for .NET 10+ that runs inside your application process with no external time-series server or ORM overhead. Annotate an unmanaged C# `struct` with `[ChronoTable]`, write telemetry rows concurrently from worker threads, and query compressed `.glacier` chunk files directly from memory-mapped spans.
 
-Annotate an unmanaged C# `struct` with `[ChronoTable]`, write telemetry records concurrently from multiple threads, compact full or partial batches to immutable `.glacier` chunk files, and query compressed columns directly via memory-mapped spans.
+At compile time, `Glacier.Chrono.Generator` emits zero-reflection compactors and SIMD query engines tailored to your struct. At runtime, `HotRingBuffer<T>` isolates producer and consumer cursors across 128-byte cache-line boundaries, while Delta-of-Delta timestamps, Gorilla XOR or ALP floats, RLE categories, and `stackalloc` zone-map headers prune out-of-range chunks in `O(1)`.
 
-## Install
+![Glacier.Chrono Overview](assets/overview.jpg)
+
+## Quick Start
+
+Install from NuGet (bundles `Glacier.Chrono.Generator` automatically under `analyzers/dotnet/cs`):
 
 ```bash
 dotnet add package Glacier.Chrono
 ```
 
-Installing `Glacier.Chrono` bundles the `Glacier.Chrono.Generator` Roslyn source generator automatically under `analyzers/dotnet/cs`.
-
-## Quick Start
-
-Define a schema, ingest rows concurrently, compact a batch, and run a zone-map pruned query:
+Define a `[ChronoTable]` struct, ingest rows into `HotRingBuffer<T>`, compact to a `.glacier` chunk, and run a pruned query:
 
 ```csharp
 using System;
 using System.Runtime.InteropServices;
 using Glacier.Chrono.Storage;
 
-namespace MyApp;
-
 [ChronoTable]
 [StructLayout(LayoutKind.Sequential, Pack = 1)]
 public struct SystemMetric
 {
-    [Timestamp]
-    public long Time;
-
-    [Metric]
-    public float CpuTemp;
-
-    [Category]
-    public int ServerId;
+    [Timestamp] public long Time;
+    [Metric] public float CpuTemp;
+    [Category] public int ServerId;
 }
 
-public static class Example
+var ringBuffer = new HotRingBuffer<SystemMetric>(capacity: 16_384);
+long baseTicks = DateTime.UtcNow.Date.Ticks;
+
+for (int i = 0; i < 1_000; i++)
 {
-    public static double Run()
-    {
-        var ringBuffer = new HotRingBuffer<SystemMetric>(capacity: 16_384);
-        long baseTicks = DateTime.UtcNow.Date.Ticks;
-
-        for (int i = 0; i < 1_000; i++)
-        {
-            var row = new SystemMetric
-            {
-                Time = baseTicks + (i * TimeSpan.TicksPerSecond),
-                CpuTemp = 45.0f + (i % 10) * 0.1f,
-                ServerId = i % 4
-            };
-            ringBuffer.Write(in row);
-        }
-
-        long nextSequence = 0;
-        var compBuffers = new SystemMetricCompactorBuffers(maxBatchSize: 1_000);
-        SystemMetricCompactor.CompactBatch(ringBuffer, ref nextSequence, 1_000, "./glacier_data", compBuffers);
-
-        var queryBuffers = new SystemMetricQueryBuffers(maxBatchSize: 1_000);
-        return SystemMetricQueryEngine.GetAverageCpuTempForServerId("./glacier_data/chunk_0.glacier", targetServerId: 1, queryBuffers);
-    }
+    var row = new SystemMetric { Time = baseTicks + (i * TimeSpan.TicksPerSecond), CpuTemp = 45.0f + (i % 10) * 0.1f, ServerId = i % 4 };
+    ringBuffer.Write(in row);
 }
+
+long nextSequence = 0;
+var compBuffers = new SystemMetricCompactorBuffers(maxBatchSize: 1_000);
+SystemMetricCompactor.CompactBatch(ringBuffer, ref nextSequence, 1_000, "./glacier_data", compBuffers);
+
+var queryBuffers = new SystemMetricQueryBuffers(maxBatchSize: 1_000);
+double avg = SystemMetricQueryEngine.GetAverageCpuTempForServerId("./glacier_data/chunk_0.glacier", targetServerId: 1, queryBuffers);
 ```
 
-## What You Can Do
+## Key Capabilities
 
-- **Concurrent Lock-Free Ingestion (`HotRingBuffer<T>`)**: Write unmanaged telemetry structs from multiple threads using bounded `Write`/`TryWrite` timeouts, cancellation tokens, and single- or multi-consumer batch claims (`TryReadBatch`, `TryConsumeBatch`).
-- **Compile-Time Schema Generation (`[ChronoTable]`)**: Annotate any non-generic unmanaged struct with `[Timestamp]`, `[Metric]` (`float` or `double`), and optional `[Category]` (`int`) fields or properties to generate zero-reflection compactors and query engines.
-- **Four Time-Series Codecs**: Compress 64-bit timestamps with Delta-of-Delta (`TimestampCompressor`), category IDs with Run-Length Encoding (`IntegerRleCompressor`), and floats/doubles with either IEEE-754 XOR (`GorillaCompressor`) or Adaptive Lossless Floating-Point (`AlpCompressor`).
-- **Zone-Map Pruned SIMD Queries**: Skip out-of-range `.glacier` chunk files in `O(1)` by reading `[MinTimestamp, MaxTimestamp]` headers on the stack, skip timestamp decompression on fully contained chunks, and aggregate projected columns with widened `Vector<double>` accumulators.
-
-## Platform & Compatibility
-
-- **Runtime**: .NET 10.0 (`net10.0`), `<IsAotCompatible>true</IsAotCompatible>`, zero runtime reflection.
-- **Hardware Intrinsics**: Uses `System.Numerics.Vector<T>` SIMD instructions when hardware-accelerated and falls back to scalar loops otherwise.
-- **Stand-Alone vs. Ecosystem Build**: Works standalone with built-in codecs; when compiled in a workspace alongside `Glacier.Storage`, `AlpCompressor` delegates directly to `Glacier.Storage.Encoding.AlpCompressor`.
+| Area | What It Does | Implementation Details |
+| :--- | :--- | :--- |
+| **Lock-Free Ingest** | Concurrent multi-producer `HotRingBuffer<T>` with timeouts and batch claims | `PaddedCursor` (128B) + `PaddedSequence` (64B) prevent false sharing |
+| **Source-Generated Schemas** | `[ChronoTable]` over any unmanaged `struct` (`[Timestamp]`, `[Metric]`, `[Category]`) | Zero-reflection Roslyn incremental generator (`Glacier.Chrono.Generator`) |
+| **Columnar Compression** | Delta-of-Delta timestamps, Gorilla XOR, ALP / `ALP_RD` floats, RLE categories | Delegates to `Glacier.Storage.Encoding.AlpCompressor` when paired |
+| **Zone-Map SIMD Scans** | `O(1)` chunk skipping via `[MinTimestamp, MaxTimestamp]` headers | `RandomAccess.Read` into `stackalloc` + `Vector<double>` accumulators |
 
 ## Benchmarks
 
-Measured in Release on Windows 11 with .NET 10.0.15 and an AMD Ryzen AI 9 HX 370 (`Glacier.Chrono.Benchmarks` console suite). See [Benchmark Report](docs/benchmarks.md) for machine specs and BenchmarkDotNet options.
+Measured in `Release` on Windows 11 with `.NET 10.0.15` and an AMD Ryzen AI 9 HX 370 (`Glacier.Chrono.Benchmarks` console suite):
 
 | Workload | Measured Time | Notes |
 | :--- | :--- | :--- |
 | `HotRingBuffer<TelemetryRow>` ingest (`8` threads, `4,000,000` rows) | `445.20 ms` | `8.98 M rows/sec` (`111.3 ns/row`) |
 | `HotRingBuffer<TelemetryRow>` ingest (`1` thread, `1,000,000` rows) | `44.60 ms` | `22.42 M rows/sec` |
 | `TimestampCompressor` DoD compress / decompress (`100k` values) | `0.109 ms` / `0.198 ms` | 64-bit timestamps |
-| `GorillaCompressor` compress / decompress (`100k` floats) | `0.608 ms` / `0.721 ms` | 32-bit IEEE-754 floats |
-| `IntegerRleCompressor` compress / decompress (`100k` ints) | `0.344 ms` / `0.438 ms` | Low-cardinality `int32` categories |
-| `AlpCompressor` compress / decompress (`65,535` floats) | `0.797 ms` / `0.270 ms` | `196,653 B` output (`75.0%` of raw) |
-| `QueryEngine.GetAverageCpuUsageForEntity` (`100k` rows) | `1.155 ms` | MMF projection + SIMD entity scan |
+| `GorillaCompressor` / `AlpCompressor` (`100k` / `65,535` floats) | `0.608 ms` / `0.797 ms` | ALP hits `0.270 ms` decompress (`75.0%` size) |
+| `QueryEngine.GetAverageCpuUsageForEntity` (`100k` rows) | `1.155 ms` | `.glacier` v3 MMF + SIMD scan |
 
-## Documentation
+See [Benchmark Report](docs/benchmarks.md) for machine specs and BenchmarkDotNet reproduction commands.
 
-- [User Manual](docs/manual.md) — Guide to schemas, ring buffer APIs, compaction, codecs, and querying
-- [Architecture](docs/architecture.md) — Binary `.glacier` v3 header spec, lock-free slot state machine, and SIMD scan pipeline
-- [Benchmarks](docs/benchmarks.md) — Full Release benchmark report and reproduction commands
-- [Changelog](CHANGELOG.md) — Release notes across versions
+## Go Deeper
 
-## License & Credits
+- [Tutorial 01: Getting Started](docs/tutorials/01_getting_started.md) — build a telemetry recorder, compact chunks, and query time ranges
+- [User Manual](docs/manual.md) — schema attributes, ring buffer APIs, compaction, codecs, and querying
+- [Architecture](docs/architecture.md) — `.glacier` v3 binary header layout, lock-free slot state machine, and SIMD scan pipeline
+- [Benchmarks](docs/benchmarks.md) and [Changelog](CHANGELOG.md) — Release timings and version notes
+- [Demo App](samples/Glacier.Chrono.Demo/Glacier.Chrono.Demo.csproj) — runnable sample application
 
-Licensed under the [MIT License](LICENSE). Copyright (c) 2026 Ian Cowley.
+## Part of the Glacier Ecosystem
 
-Developed by Ian Cowley, Antigravity (Google DeepMind) and Claude.
+`Glacier.Chrono` sits in Pillar 1 of the [Glacier Ecosystem](https://github.com/ian-cowley/Glacier.Ecosystem) for high-frequency telemetry and time-series workloads:
+
+- [Glacier.Storage](https://github.com/ian-cowley/Glacier.Storage) — provides the shared `AlpCompressor` codec when compiled together
+- [Glacier.Formats](https://github.com/ian-cowley/Glacier.Formats) — Parquet v1, Snappy, and Arrow IPC codecs for archival export
+- [Glacier.Polaris](https://github.com/ian-cowley/Glacier.Polaris) — columnar DataFrames for ad-hoc joins and rolling analytics
+- [Glacier.Plot](https://github.com/ian-cowley/Glacier.Plot) — GPU/SIMD 2D plotting engine for high-density time-series traces
+
+## Credits & Support
+
+Created by **Ian Cowley** — **[Glacier Software](https://glaciersoftware.dev/)** · MIT License ([LICENSE](LICENSE))  
+Developed with Antigravity (Google DeepMind) and Claude.
+
+- **Website & Docs:** [glaciersoftware.dev](https://glaciersoftware.dev/)
+- **All Repositories:** [github.com/ian-cowley](https://github.com/ian-cowley)
+- **GitHub Sponsors:** [github.com/sponsors/ian-cowley](https://github.com/sponsors/ian-cowley)
+- **Buy Me a Coffee:** [buymeacoffee.com/glaciersoftware](https://buymeacoffee.com/glaciersoftware)

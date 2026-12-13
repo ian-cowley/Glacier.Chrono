@@ -50,7 +50,7 @@ Glacier.Chrono is built for extreme performance. To maintain our current through
 * Telemetry records must be unmanaged structs annotated with `[StructLayout(LayoutKind.Sequential, Pack = 1)]` to enable direct binary projection and pointer cast operations.
 
 ### C. Bit-Packing Optimizations
-* Any updates to the bit-packing engines must utilize 64-bit CPU register accumulators.
+* Any updates to the bit-packing engines must use 64-bit CPU register accumulators.
 * Standard bit-by-bit looping must be avoided on critical paths.
 * When writing data via `BitWriter`, you **must** call `.Flush()` at the end of the batch to write out any trailing bits.
 
@@ -64,6 +64,6 @@ Glacier.Chrono is built for extreme performance. To maintain our current through
 
 1. **Create an Issue**: Open an issue to discuss major architectural proposals before writing code.
 2. **Branch Naming**: Use clear branch names: `feature/your-feature` or `bugfix/issue-id`.
-3. **Run Verification**: Ensure `dotnet build` succeeds with zero errors/warnings, and that the Demo validation passes.
+3. **Run Verification**: Verify `dotnet build` succeeds with zero errors/warnings, and that the Demo validation passes.
 4. **Benchmark**: If changing any code in `Compression`, `Storage`, or `Query`, run the benchmark suite and paste the before/after results in your PR description.
-5. **Submit PR**: Target the `main` branch. Provide a comprehensive summary of changes, motivation, and verification steps.
+5. **Submit PR**: Target the `main` branch. Provide a clear summary of changes, motivation, and verification steps.
