@@ -53,6 +53,12 @@ public class CompactorBuffers
             throw new ArgumentOutOfRangeException(nameof(batchSize), "Batch size must be greater than zero.");
         }
 
+        const int maxAllowedBatchSize = 100_000_000;
+        if (batchSize <= 0 || batchSize > maxAllowedBatchSize)
+        {
+            throw new ArgumentOutOfRangeException(nameof(batchSize), $"Batch size must be between 1 and {maxAllowedBatchSize}.");
+        }
+
         RowBuffer = new TelemetryRow[batchSize];
         Timestamps = new long[batchSize];
         CpuUsages = new float[batchSize];
@@ -63,10 +69,10 @@ public class CompactorBuffers
         // - Timestamps (DoD): 9 bytes per row max
         // - Floats (Gorilla): 6 bytes per row max
         // - Integers (RLE): 5 bytes per row max
-        CompressedTimestamps = new byte[batchSize * 9 + 64];
-        CompressedCpuUsages = new byte[batchSize * 6 + 64];
-        CompressedMemUsages = new byte[batchSize * 6 + 64];
-        CompressedEntityIds = new byte[batchSize * 5 + 64];
+        CompressedTimestamps = new byte[checked(batchSize * 9 + 64)];
+        CompressedCpuUsages = new byte[checked(batchSize * 6 + 64)];
+        CompressedMemUsages = new byte[checked(batchSize * 6 + 64)];
+        CompressedEntityIds = new byte[checked(batchSize * 5 + 64)];
 
         FileHeaderBuffer = new byte[Compactor.HeaderSize];
     }
@@ -154,8 +160,10 @@ public static class Compactor
         // 3. Matrix Transpose (AoS to SoA) and Metric Zone-Map Bound Tracking
         float minCpu = float.MaxValue;
         float maxCpu = float.MinValue;
+        bool hasFiniteCpu = false;
         float minMem = float.MaxValue;
         float maxMem = float.MinValue;
+        bool hasFiniteMem = false;
         int minEntity = int.MaxValue;
         int maxEntity = int.MinValue;
 
@@ -171,13 +179,29 @@ public static class Compactor
             buffers.MemUsages[i] = mem;
             buffers.EntityIds[i] = ent;
 
-            if (cpu < minCpu) minCpu = cpu;
-            if (cpu > maxCpu) maxCpu = cpu;
-            if (mem < minMem) minMem = mem;
-            if (mem > maxMem) maxMem = mem;
+            if (!float.IsNaN(cpu))
+            {
+                if (!hasFiniteCpu) { minCpu = maxCpu = cpu; hasFiniteCpu = true; }
+                else
+                {
+                    if (cpu < minCpu) minCpu = cpu;
+                    if (cpu > maxCpu) maxCpu = cpu;
+                }
+            }
+            if (!float.IsNaN(mem))
+            {
+                if (!hasFiniteMem) { minMem = maxMem = mem; hasFiniteMem = true; }
+                else
+                {
+                    if (mem < minMem) minMem = mem;
+                    if (mem > maxMem) maxMem = mem;
+                }
+            }
             if (ent < minEntity) minEntity = ent;
             if (ent > maxEntity) maxEntity = ent;
         }
+        if (!hasFiniteCpu) { minCpu = float.NaN; maxCpu = float.NaN; }
+        if (!hasFiniteMem) { minMem = float.NaN; maxMem = float.NaN; }
 
         long minTimestamp = buffers.Timestamps[0];
         long maxTimestamp = buffers.Timestamps[batchSize - 1];

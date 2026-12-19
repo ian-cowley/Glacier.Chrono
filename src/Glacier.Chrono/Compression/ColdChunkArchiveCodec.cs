@@ -120,36 +120,67 @@ public static class ColdChunkArchiveCodec
         byte[] archived = new byte[GetMaxArchivedSize(sourceBytes.Length)];
         int written = ArchiveChunk(sourceBytes, archived, order);
 
-        string tempPath = archiveFilePath + ".tmp";
-        using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        string tempPath = archiveFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            fs.Write(archived, 0, written);
-            fs.Flush(flushToDisk: true);
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(archived, 0, written);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, archiveFilePath, overwrite: true);
         }
-        File.Move(tempPath, archiveFilePath, overwrite: true);
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
+        }
     }
+
+    /// <summary>Default maximum restored chunk size (256 MiB) for <see cref="RestoreChunkFile(string, string)"/>.</summary>
+    public const int DefaultMaxRestoredChunkBytes = 256 * 1024 * 1024;
 
     /// <summary>
     /// Atomically restores an archived cold chunk file back to an exact <c>.glacier</c> chunk file,
     /// verifying its BLAKE3 integrity tag before committing the file rename.
     /// </summary>
     public static void RestoreChunkFile(string archiveFilePath, string restoredGlacierFilePath)
+        => RestoreChunkFile(archiveFilePath, restoredGlacierFilePath, DefaultMaxRestoredChunkBytes);
+
+    /// <summary>
+    /// Atomically restores an archived cold chunk file back to an exact <c>.glacier</c> chunk file
+    /// with an explicit restored-length cap.
+    /// </summary>
+    public static void RestoreChunkFile(string archiveFilePath, string restoredGlacierFilePath, int maxRestoredBytes)
     {
         ArgumentException.ThrowIfNullOrEmpty(archiveFilePath);
         ArgumentException.ThrowIfNullOrEmpty(restoredGlacierFilePath);
+        ArgumentOutOfRangeException.ThrowIfNegative(maxRestoredBytes);
 
         byte[] archivedBytes = File.ReadAllBytes(archiveFilePath);
         int restoredLen = GetRestoredLength(archivedBytes);
+        if (restoredLen < 0 || restoredLen > maxRestoredBytes)
+        {
+            throw new InvalidDataException($"Archived chunk restored length ({restoredLen}) exceeds limit ({maxRestoredBytes}).");
+        }
         byte[] restored = new byte[restoredLen];
         RestoreChunk(archivedBytes, restored);
 
-        string tempPath = restoredGlacierFilePath + ".tmp";
-        using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        string tempPath = restoredGlacierFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
         {
-            fs.Write(restored, 0, restoredLen);
-            fs.Flush(flushToDisk: true);
+            using (var fs = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.Write(restored, 0, restoredLen);
+                fs.Flush(flushToDisk: true);
+            }
+            File.Move(tempPath, restoredGlacierFilePath, overwrite: true);
         }
-        File.Move(tempPath, restoredGlacierFilePath, overwrite: true);
+        catch
+        {
+            try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            throw;
+        }
     }
 
     private static void ValidateHeader(ReadOnlySpan<byte> archivedChunk, out int originalLength, out ulong expectedTag)
