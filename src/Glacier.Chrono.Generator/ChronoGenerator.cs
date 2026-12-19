@@ -362,11 +362,11 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         foreach (string c in categories)
             sb.AppendLine($"        {c}s = new int[batchSize];");
         sb.AppendLine();
-        sb.AppendLine("        CompressedTimestamps = new byte[batchSize * 9 + 64];");
+        sb.AppendLine("        CompressedTimestamps = new byte[checked(batchSize * 9 + 64)];");
         foreach (var m in metrics)
-            sb.AppendLine($"        Compressed{m.Name}s = new byte[batchSize * {m.CompressedStrideBytes} + 64];");
+            sb.AppendLine($"        Compressed{m.Name}s = new byte[checked(batchSize * {m.CompressedStrideBytes} + 64)];");
         foreach (string c in categories)
-            sb.AppendLine($"        Compressed{c}s = new byte[batchSize * 5 + 64];");
+            sb.AppendLine($"        Compressed{c}s = new byte[checked(batchSize * 5 + 64)];");
         sb.AppendLine();
         sb.AppendLine($"        FileHeaderBuffer = new byte[{headerSize}];");
         sb.AppendLine("    }");
@@ -424,6 +424,7 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         {
             sb.AppendLine($"        double min{m.Name} = double.MaxValue;");
             sb.AppendLine($"        double max{m.Name} = double.MinValue;");
+            sb.AppendLine($"        bool hasFinite{m.Name} = false;");
         }
         foreach (string c in categories)
         {
@@ -438,8 +439,15 @@ public sealed class ChronoGenerator : IIncrementalGenerator
         {
             sb.AppendLine($"            {m.ClrType} val{m.Name} = rowSpan[i].{m.Name};");
             sb.AppendLine($"            buffers.{m.Name}s[i] = val{m.Name};");
-            sb.AppendLine($"            if (val{m.Name} < min{m.Name}) min{m.Name} = val{m.Name};");
-            sb.AppendLine($"            if (val{m.Name} > max{m.Name}) max{m.Name} = val{m.Name};");
+            sb.AppendLine($"            if (!double.IsNaN(val{m.Name}))");
+            sb.AppendLine("            {");
+            sb.AppendLine($"                if (!hasFinite{m.Name}) {{ min{m.Name} = max{m.Name} = val{m.Name}; hasFinite{m.Name} = true; }}");
+            sb.AppendLine("                else");
+            sb.AppendLine("                {");
+            sb.AppendLine($"                    if (val{m.Name} < min{m.Name}) min{m.Name} = val{m.Name};");
+            sb.AppendLine($"                    if (val{m.Name} > max{m.Name}) max{m.Name} = val{m.Name};");
+            sb.AppendLine("                }");
+            sb.AppendLine("            }");
         }
         foreach (string c in categories)
         {
@@ -449,6 +457,10 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             sb.AppendLine($"            if (val{c} > max{c}) max{c} = val{c};");
         }
         sb.AppendLine("        }");
+        foreach (var m in metrics)
+        {
+            sb.AppendLine($"        if (!hasFinite{m.Name}) {{ min{m.Name} = double.NaN; max{m.Name} = double.NaN; }}");
+        }
         sb.AppendLine();
         sb.AppendLine("        long minTimestamp = buffers.Timestamps[0];");
         sb.AppendLine("        long maxTimestamp = buffers.Timestamps[batchSize - 1];");
@@ -706,11 +718,11 @@ public sealed class ChronoGenerator : IIncrementalGenerator
             sb.AppendLine($"        {m.Name}s = new {m.ClrType}[maxBatchSize];");
         foreach (string c in categories)
             sb.AppendLine($"        {c}s = new int[maxBatchSize];");
-        sb.AppendLine("        CompressedTimestampBuffer = new byte[maxBatchSize * 9 + 64];");
+        sb.AppendLine("        CompressedTimestampBuffer = new byte[checked(maxBatchSize * 9 + 64)];");
         foreach (var m in metrics)
-            sb.AppendLine($"        Compressed{m.Name}Buffer = new byte[maxBatchSize * {m.CompressedStrideBytes} + 64];");
+            sb.AppendLine($"        Compressed{m.Name}Buffer = new byte[checked(maxBatchSize * {m.CompressedStrideBytes} + 64)];");
         foreach (string c in categories)
-            sb.AppendLine($"        Compressed{c}Buffer = new byte[maxBatchSize * 5 + 64];");
+            sb.AppendLine($"        Compressed{c}Buffer = new byte[checked(maxBatchSize * 5 + 64)];");
         sb.AppendLine("    }");
         sb.AppendLine("}");
         sb.AppendLine();

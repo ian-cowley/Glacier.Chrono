@@ -43,9 +43,10 @@ public class QueryBuffers
     /// <param name="maxBatchSize">Maximum row count supported per chunk scan.</param>
     public QueryBuffers(int maxBatchSize)
     {
-        if (maxBatchSize <= 0)
+        const int maxAllowedBatchSize = 100_000_000;
+        if (maxBatchSize <= 0 || maxBatchSize > maxAllowedBatchSize)
         {
-            throw new ArgumentOutOfRangeException(nameof(maxBatchSize), "Max batch size must be greater than zero.");
+            throw new ArgumentOutOfRangeException(nameof(maxBatchSize), $"Max batch size must be between 1 and {maxAllowedBatchSize}.");
         }
 
         Timestamps = new long[maxBatchSize];
@@ -54,10 +55,10 @@ public class QueryBuffers
         EntityIds = new int[maxBatchSize];
 
         // Safe worst-case pre-allocated buffers (9B/row DoD, 6B/row Gorilla floats, 5B/row RLE ints)
-        CompressedTimestampBuffer = new byte[maxBatchSize * 9 + 64];
-        CompressedCpuBuffer = new byte[maxBatchSize * 6 + 64];
-        CompressedMemBuffer = new byte[maxBatchSize * 6 + 64];
-        CompressedEntityIdBuffer = new byte[maxBatchSize * 5 + 64];
+        CompressedTimestampBuffer = new byte[checked(maxBatchSize * 9 + 64)];
+        CompressedCpuBuffer = new byte[checked(maxBatchSize * 6 + 64)];
+        CompressedMemBuffer = new byte[checked(maxBatchSize * 6 + 64)];
+        CompressedEntityIdBuffer = new byte[checked(maxBatchSize * 5 + 64)];
     }
 }
 

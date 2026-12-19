@@ -47,3 +47,25 @@ bin/
 obj/
 *.tmp
 !.env.example
+
+# Glacier Standardized Secret & Local Credential Hygiene
+.env
+.env.*
+.vault_pass
+*.vault
+*.p12
+*.cer
+*.crt
+*.jks
+*.keystore
+id_rsa
+id_ed25519
+id_ecdsa
+*secret*
+appsettings.*.local.json
+appsettings.Secrets.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
